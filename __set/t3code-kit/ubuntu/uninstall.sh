@@ -19,15 +19,76 @@ with open("/proc/self/mountinfo", "rb") as mounts:
         p = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), line.split()[4])
         if p == path or p.startswith(path + b"/"):
             sys.exit("삭제 경로 안의 마운트를 먼저 분리하세요.")
+
 PY
   local repo
   repo=$(find -P "$1" -xdev \( -name .git -o -name HEAD -path '*/HEAD' -execdir test -d objects \; \) -print -quit)
   [[ -z $repo ]] || fail '삭제 경로에서 Git 저장소를 발견했습니다. 먼저 이동하세요.'
 }
-check_tree "$T3_HOME/runtime"
+check_protected() {
+  /usr/bin/python3 -I - "$@" <<'PY'
+import os, sys
+from pathlib import Path
+
+# Read directory entries and link destinations only. An independent profile can
+# contain a key linked into the deletion tree even when its own root is outside.
+targets = {Path(item) for item in sys.argv[1:]}
+if not targets:
+    sys.exit(0)
+home = Path.home()
+protected = [home / name for name in (
+    ".ssh", ".codex", ".gemini", ".gitconfig", ".config/git",
+    ".profile", ".bash_profile", ".bash_login", ".bashrc",
+    ".zshenv", ".zprofile", ".zlogin", ".zshrc",
+)]
+protected += [Path(os.environ[key]) for key in
+              ("CODEX_HOME", "GEMINI_HOME", "GIT_CONFIG_GLOBAL", "GOOGLE_APPLICATION_CREDENTIALS")
+              if os.environ.get(key)]
+
+def checked_target(entry):
+    # Follow each path component. A chain ending outside T3 can still use an
+    # intermediate directory link that the uninstall would remove.
+    current = Path("/")
+    pending = list(reversed(entry.absolute().parts[1:]))
+    links = 0
+    while pending:
+        part = pending.pop()
+        current = current.parent if part == ".." else current / part
+        if current in targets:
+            sys.exit("독립 인증/설정이 삭제 경로를 사용합니다. 먼저 이동하세요.")
+        if current.is_symlink():
+            links += 1
+            if links > 40:
+                sys.exit("독립 인증/설정에 해석할 수 없는 링크 체인이 있습니다.")
+            dest = Path(os.readlink(current))
+            current = Path("/") if dest.is_absolute() else current.parent
+            pending.extend(reversed(dest.parts[1:] if dest.is_absolute() else dest.parts))
+    if any(current in target.parents for target in targets):
+        sys.exit("삭제 경로가 독립 인증/설정 디렉터리 안에 있습니다.")
+    return current
+
+seen = set()
+pending_dirs = [checked_target(root) for root in protected]
+while pending_dirs:
+    directory = pending_dirs.pop()
+    if not directory.is_dir():
+        continue
+    info = directory.stat()
+    identity = (info.st_dev, info.st_ino)
+    if identity in seen:
+        continue
+    seen.add(identity)
+    with os.scandir(directory) as children:
+        for child in children:
+            if child.is_symlink():
+                pending_dirs.append(checked_target(Path(child.path)))
+            elif child.is_dir(follow_symlinks=False):
+                pending_dirs.append(Path(child.path))
+PY
+}
 check_purge() {
   check_tree "$T3_HOME"
-  local folder first external target
+  local folder first
   # T3 also creates scratch threads without Git and in-home project checkouts.
   for folder in worktrees scratch projects workflows; do
     if [[ -d $T3_HOME/$folder ]]; then
@@ -35,21 +96,40 @@ check_purge() {
       [[ -z $first ]] || fail "$folder 안에 작업물이 있습니다. 먼저 이동하세요."
     fi
   done
-  for external in "$HOME/.ssh" "$HOME/.codex" "$HOME/.gemini" "$HOME/.gitconfig" \
-      "${GEMINI_HOME:-$HOME/.gemini}" "${CODEX_HOME:-$HOME/.codex}" "${GIT_CONFIG_GLOBAL:-$HOME/.gitconfig}"; do
-    target=$(realpath -m -- "$external")
-    [[ $target != "$T3_HOME" && $target != "$T3_HOME/"* ]] || fail '독립 인증/설정 경로가 삭제 범위 안에 있습니다.'
-  done
 }
+T3="$T3_HOME/runtime/versions/$VERSION/t3"
+targets=()
+if [[ -x $T3 ]]; then
+  targets+=("$T3_HOME/runtime")
+  for item in "$BIN" "$FRAGMENT"; do
+    if [[ -e $item ]]; then targets+=("$item"); fi
+  done
+  # Official uninstall also removes recorded launchers that still belong to T3.
+  # Only their directory entries can be unlinked, never their symlink targets.
+  if [[ -f $T3_HOME/runtime/launchers ]]; then
+    while IFS= read -r item || [[ -n $item ]]; do
+      item=${item%$'\r'}
+      if [[ -e $item || -L $item ]]; then
+        directory=$(realpath -e -- "$(dirname -- "$item")")
+        targets+=("$directory/${item##*/}")
+      fi
+    done < "$T3_HOME/runtime/launchers"
+  fi
+fi
+if [[ -f $DROPIN ]] && owned_dropin; then targets+=("$DROPIN"); fi
 if [[ ${1:-} == --purge && -d $T3_HOME ]]; then
+  targets+=("$T3_HOME")
+  check_protected "${targets[@]}"
   check_purge
   printf '삭제 대상: %s (대화, 설정, 캐시, 로그, T3 관리 인증 포함)\n' "$T3_HOME"
   printf '모든 Desktop/SSH 연결을 종료하고 필요한 작업물을 백업한 후 DELETE 입력: '
   read -r answer || fail '취소했습니다.'
   [[ $answer == DELETE ]] || fail '취소했습니다.'
+else
+  check_tree "$T3_HOME/runtime"
 fi
+check_protected "${targets[@]}"
 # Partial installs may lack a launcher. Leave ambiguous remnants for inspection.
-T3="$T3_HOME/runtime/versions/$VERSION/t3"
 if [[ -x $T3 ]]; then
   require_t3
   "$T3" uninstall --yes
@@ -78,6 +158,7 @@ PYCODE
 fi
 if [[ ${1:-} == --purge && -d $T3_HOME ]]; then
   no_other_server
+  check_protected "$T3_HOME"
   check_purge
   rm -rf --one-file-system -- "$T3_HOME"
 fi
