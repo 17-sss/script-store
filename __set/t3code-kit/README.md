@@ -1,104 +1,148 @@
-# T3 Code 설치 및 관리 스크립트
+# T3 Code를 Ubuntu VM에서 실행하기
 
-구성: Proxmox Ubuntu VM = 상시 실행 서버 / Windows·macOS = Desktop SSH 클라이언트.
-기존 SSH config, Codex·Antigravity CLI 및 각자의 인증 정보를 변경하지 않는다.
-기본 경로(`~/.t3`)와 공식 안정판, Homebrew 및 winget 설치를 전제로 한다.
+Ubuntu의 일반 사용자 한 계정에서 프로젝트, T3 Code 서버, Codex와 Antigravity를 관리한다. Windows와 macOS에는 Desktop만 설치한다. 각 PC의 Desktop에 기존 OpenSSH 별칭을 한 번 등록하면 T3 Connect 로그인, 공유기 포트 개방, WSL 없이 서버에 연결할 수 있다.
 
-## 1. Ubuntu VM
+2026-12-11 기준 GitHub 최신 안정판은 **v0.1.15** (`4a68c841`)였다. 아래 명령은 저장소의 `__set/t3code-kit`에서 시작한다. 설치 전에 실행 중인 에이전트 작업을 끝내고 Desktop을 종료한다. 기존 조직 정책과 충돌하면 관리자에게 병합을 요청한다. [공식 릴리스](https://github.com/pingdotgg/t3code/releases/tag/v0.1.15) · [공식 설치 문서](https://t3.codes/docs/install)
 
-일반 사용자(기존 CLI를 설치한 계정)로 로그인한 후:
+## Ubuntu 서버
 
-```bash
-cd t3code-kit/ubuntu
-bash install.sh
-bash manage.sh status
-```
-
-- 공식 독립 실행형 CLI 설치(기존 npm 설치본과 중복되면 `npm uninstall -g t3`를 먼저 실행하거나 설치 후 `~/.local/bin/t3`를 우선 사용).
-- systemd user service 및 linger 설정, localhost 3773 바인딩, 사용량·릴레이 텔레메트리 opt-out.
-- 기존 `service.env`의 다른 설정은 보존. PATH drop-in은 현재 CLI 위치를 기준으로 생성; nvm 버전 변경 시 재설치 실행 또는 직접 수정.
-- Proxmox VM Options > Start at boot를 활성화해야 호스트 재부팅 시 VM도 시작된다.
-- 이전에 T3 Connect 또는 Tailscale Serve를 켰다면 별도로 연결 해제해야 한다. `bash manage.sh check`로 확인하고 기존 Tailscale 라우트도 점검. 스크립트는 신규 중계 연결을 구성하지 않으며 방화벽/SSH 설정을 바꾸지 않는다.
-- 선택: 검토된 특정 안정판을 설치하려면 `T3CODE_VERSION=<version> bash install.sh`.
+Codex와 Antigravity를 사용하던 계정으로 VM에 SSH 로그인한다. nvm 사용자는 원하는 Node 버전을 활성화한 셸에서 실행한다.
 
 ```bash
-bash manage.sh status
-bash manage.sh stop
-bash manage.sh start
-bash manage.sh restart
-bash manage.sh logs
-bash manage.sh check
-bash manage.sh update
+bash ubuntu/install.sh
+bash ubuntu/manage.sh check
 ```
 
-업데이트/재시작/삭제 전 진행 중인 에이전트 작업을 종료한다.
+기본 홈은 `~/.t3`, 명령은 `~/.local/bin/t3`, 사용자 서비스는 `t3code.service`다. 설치 스크립트가 `/etc/t3code/policy.json`을 처음 만들거나 linger를 켤 때만 sudo가 필요하다. linger는 로그아웃과 VM 재부팅 이후에도 사용자 서비스를 유지한다. Proxmox 호스트도 재부팅한다면 VM의 **Start at boot**를 켠다.
 
-## 2. macOS (Desktop 전용)
-
-Homebrew 설치 필요. 일반 사용자로 실행:
+`~/.t3/service.env`에는 주소, 포트, 개인정보 설정을 기록한다. PATH는 systemd 사용자 drop-in에 기록한다. 공식 런처가 service.env의 PATH를 무시하므로 nvm 버전이나 CLI 설치 위치가 바뀌면 설치를 다시 실행한다. `check`는 실행 중인 서버 PID, 리스너, 정책, 환경 변수와 서비스 PATH에서 찾은 CLI를 확인한다. 로그인 여부는 아래의 공급자 설정에서 확인한다. [백그라운드 서비스](https://t3.codes/docs/background-service) · [CLI](https://t3.codes/docs/cli)
 
 ```bash
-cd t3code-kit/macos
-bash install.sh
-bash manage.sh status
-bash manage.sh update
+bash ubuntu/manage.sh status
+bash ubuntu/manage.sh stop
+bash ubuntu/manage.sh start
+bash ubuntu/manage.sh restart
+bash ubuntu/manage.sh logs
 ```
 
-Finder/Dock 실행에도 텔레메트리 비활성화를 적용하기 위해 시스템 전역 T3 Code 관리 정책을 설치한다(sudo 필요). 기존 다른 정책 파일을 덮어쓰지 않는다. MDM/GPO 등 기존 조직 정책이 있는 기기에서는 관리자와 협의 후 진행할 것. 별도 native 정책과 정책 파일이 동시에 존재하면 T3 Code가 시작하지 않을 수 있다.
+Ubuntu에서 검토된 **0.1.15** 설치를 복구하려면 `bash ubuntu/install.sh`를 다시 실행한다. 임의의 최신판으로 올리는 명령은 제공하지 않는다. 공식 CLI의 버전 지정 명령은 `t3 update <버전>`이다. 키트의 지원 버전을 변경할 때는 installer 해시, 서버와 Desktop의 프로토콜, 개인정보 설정을 함께 재검증한다. [업데이트 문서](https://github.com/pingdotgg/t3code/blob/v0.1.15/docs/user/updating.md)
 
-## 3. Windows (Desktop 전용)
+## macOS 클라이언트
 
-PowerShell, App Installer(winget) 필요. 일반 사용자로 실행:
+Ventura 이상, Homebrew, 시스템 OpenSSH가 필요하다. Intel과 Apple Silicon 모두 cask의 Desktop을 사용한다. Intel Mac용 독립 CLI 설치는 필요 없다.
+
+```bash
+bash mac/install.sh
+bash mac/manage.sh check
+bash mac/manage.sh start
+bash mac/manage.sh update
+```
+
+cask ID는 `t3-code`, 안정판 번들 이름은 `T3 Code (Beta).app`이다. Homebrew가 아키텍처별 SHA-256을 확인하고 키트가 설치된 앱에 대해 `codesign`과 Gatekeeper 평가를 수행한다. 기기 정책이 없으면 sudo로 파일 정책을 만든다. Finder/Dock의 OTLP 설정에는 사용자 LaunchAgent를 사용한다. 다음 로그인에서 앱 자동 재열기가 LaunchAgent보다 먼저 일어날 수 있으므로 로그인 항목에서 자동 실행을 끄고 `manage.sh start`로 시작한다. `status`, `check`, `logs`도 지원한다. [Homebrew cask](https://formulae.brew.sh/cask/t3-code) · [정책 위치](https://t3.codes/docs/managed-policy)
+
+## Windows 클라이언트
+
+64비트 Windows PowerShell 5.1 또는 PowerShell 7, App Installer(winget), Windows OpenSSH Client가 필요하다. 먼저 **관리자 PowerShell**에서 기기 정책을 준비한다.
 
 ```powershell
-cd t3code-kit\windows
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\manage.ps1 status
-powershell -NoProfile -ExecutionPolicy Bypass -File .\manage.ps1 update
+.\windows\manage.ps1 policy
 ```
 
-`Bypass`는 해당 PowerShell 프로세스에만 적용된다. 스크립트를 읽고 신뢰하는 경우에만 실행한다. 사용자 환경 변수 반영을 위해 앱 종료 후 Windows 로그아웃/로그인 권장. 별도 WSL/CLI는 설치하지 않는다.
+이후 **일반 사용자 PowerShell**에서 실행한다. 사용자 환경 변수를 처음 기록한 뒤 설치가 로그아웃을 요구하면 Windows에서 로그아웃하고 재로그인한 다음 같은 설치 명령을 다시 실행한다. 이렇게 해야 Explorer에서 처음 연 앱도 OTLP 차단 설정을 상속한다.
 
-## 4. Desktop 연결 (최초 1회, 각 PC)
+```powershell
+.\windows\install.ps1
+.\windows\manage.ps1 check
+.\windows\manage.ps1 status
+.\windows\manage.ps1 logs
+.\windows\manage.ps1 update
+```
 
-1. Settings > Environments > Add environment > SSH
-2. 기존 `~/.ssh/config`의 Host 별칭 입력
-3. Local environment 끄기(원격 전용), T3 Connect 로그인하지 않기
-4. 원격 Environment를 선택하고 Providers 설정: Codex, Antigravity만 사용
-5. 기존 Codex 인증 재사용 여부 확인. Antigravity는 T3 관리 ACP 런타임 및 별도 Google 인증 필요.
-6. 원격 Ubuntu 프로젝트 등록. GUI 설정/인증은 자동화하지 않는다.
+winget ID는 `T3Tools.T3Code`이며 기본 검토 버전은 0.1.15다. x64와 ARM64의 사용자 설치 manifest가 각각 공식 릴리스 EXE와 SHA-256을 지정한다. x64 설치 파일의 인증서 표에서 T3 Tools Inc를 확인했다. 설치 후 키트는 Windows의 Get-AuthenticodeSignature로 실행 파일의 서명 유효성을 확인한다. 앱은 시작 메뉴에서 열고 업데이트 전 트레이까지 종료한다. 별도 CLI나 WSL을 설치할 필요가 없다. [WinGet manifest](https://github.com/microsoft/winget-pkgs/tree/master/manifests/t/T3Tools/T3Code/0.1.15)
 
-공식 Desktop SSH 기능은 서버를 재사용하거나 필요할 때 런타임을 설치한다. 서버/클라이언트 호환 버전을 유지하고, 서버 실행 상태와 동일한 세션인지 확인한다.
+## Desktop에 기존 SSH 별칭 등록
 
-## 5. 삭제
+1. Windows 또는 macOS에서 **Settings → Environments → Add environment → SSH**를 선택한다.
+2. Ubuntu 서비스를 설치한 계정으로 연결되는 기존 SSH Host 별칭을 선택하거나 입력한다. PC마다 최초 한 번 등록하고, 이후에는 Desktop에서 저장된 환경을 연다. SSH 키나 MFA 인증을 요청하면 평소처럼 인증한다.
+3. 해당 Ubuntu 환경을 선택하고 프로젝트와 공급자를 추가한다. 터널과 페어링은 Desktop이 관리한다.
 
-먼저 모든 PC에서 원격 Environment를 제거/연결 해제하고 앱을 종료한다. 그렇지 않으면 Desktop이 SSH를 통해 런타임을 다시 설치할 수 있다.
+서비스가 준비돼 있으면 Desktop은 같은 계정의 기본 홈 `~/.t3`에 기록된 서버를 재사용한다. 서비스가 꺼져 있고 같은 T3 홈을 사용 중인 서버가 없으면 별도 loopback 서버를 시작할 수 있다. Desktop이 요구하는 실행 버전이 없으면 원격 런타임을 먼저 다운로드할 수도 있다. 두 방식 모두 Ubuntu 기기 정책에서 텔레메트리와 T3 Connect를 차단한다. [공식 SSH 안내](https://t3.codes/docs/remote-access#desktop-managed-ssh) · [릴리스 SSH 구현](https://github.com/pingdotgg/t3code/blob/v0.1.15/packages/ssh/src/tunnel.ts)
+
+**별도 서버의 OTLP 및 Tailscale Serve 설정**은 Ubuntu 로그인 셸에서 가져온다. 설치 스크립트는 깨끗한 환경에서 로그인 셸을 띄워 확인하고 필요하면 Bash가 읽는 첫 로그인 파일(`~/.bash_profile`, `~/.bash_login`, `~/.profile` 순) 또는 Zsh의 `~/.zlogin`에 아래 한 줄을 추가한다. 기존 내용을 보존하며 일반 제거와 Purge 후에도 이 설정을 유지한다. 사용자 지정 시작 파일이나 다른 셸을 쓰면 해당 셸 문법으로 같은 세 변수를 내보내고 설치를 다시 실행한다. 별도 서버에서만 공급자를 찾지 못하면 Ubuntu 로그인 셸의 PATH도 확인한다. systemd의 PATH drop-in은 별도 서버에 적용되지 않는다.
+
+```sh
+export T3CODE_TELEMETRY_ENABLED=false T3CODE_OTEL_SDK_DISABLED=true T3CODE_TAILSCALE_SERVE=false
+```
+
+## 구독 계정과 인증 데이터
+
+- **Codex**는 Ubuntu에서 `codex login status`로 확인한다. 필요하면 `codex login`으로 ChatGPT에 로그인한다. Desktop의 원격 **Settings → Providers → Codex → Configure manually**에서 같은 바이너리와 기존 `CODEX_HOME`을 선택한다. 파일 기반 인증은 기본 `~/.codex/auth.json`에, 설정에 따라 OS 자격 증명 저장소에 있을 수 있다. 이 구성에는 T3 관리형 ChatGPT 연결이나 shadow home이 필요 없다. [T3의 Codex 설정](https://github.com/pingdotgg/t3code/blob/v0.1.15/docs/user/providers-codex.md) · [OpenAI 인증](https://developers.openai.com/codex/auth/)
+- **Antigravity**는 기존 `agy` 1.5.1 이상(공식 권장 1.5.22 이상)이면 원격 Providers에서 활성화하고 PATH 또는 **Binary path**로 지정한다. 일괄 **Set up**은 CLI 설치를 시도하므로 기존 설치를 쓸 때는 건너뛴다. **Google account → Sign in**으로 Google 공식 인증을 완료한다. 실행 파일을 공유해도 T3 ACP 인스턴스의 로그인은 터미널 로그인과 별개다. 인스턴스 프로필은 `~/.t3/userdata/providers/antigravity/` 아래에 있다. 사용 한도 조회 시 T3는 **자체 인스턴스의 OAuth 토큰**을 전용 `usage-home`에 복사하고 권한을 0600으로 설정한다. 이 디렉터리도 인증 자료로 취급한다. [T3의 Antigravity 설정](https://github.com/pingdotgg/t3code/blob/v0.1.15/docs/user/providers-antigravity.md) · [사용량 조회 구현](https://github.com/pingdotgg/t3code/blob/v0.1.15/apps/server/src/provider/antigravityUsageLimits.ts) · [Google CLI](https://antigravity.google/docs/getting-started)
+
+## 개인정보와 네트워크
+
+과거 서버 분석 코드는 `~/.codex/auth.json`과 `~/.claude.json`에서 계정 식별자를 읽고 해시를 이벤트 식별자와 소유자 값에 사용했다. PR #42299에서 해당 경로를 삭제했다. **v0.1.15 소스에서 이 수정이 반영된 것을 확인했다.** 활성 상태의 분석 코드는 임의 설치 ID의 해시와 연결된 경우 T3 Connect 계정 또는 클라이언트 기기 식별자를 사용할 수 있다. 해당 PR에서 원본 OAuth 토큰이나 소스코드 전송이 확인된 것은 아니다. [수정 PR과 diff](https://github.com/pingdotgg/t3code/pull/42299/files) · [안정판 Identify.ts](https://github.com/pingdotgg/t3code/blob/v0.1.15/apps/server/src/telemetry/Identify.ts)
+
+| 제어 | 적용 범위 |
+| --- | --- |
+| `limits.telemetry=false`, `T3CODE_TELEMETRY_ENABLED=false` 또는 `DO_NOT_TRACK=1` | 서버 사용량 이벤트와 릴레이 진단. 관리 정책은 앱 재시작 때 읽힌다. |
+| `T3CODE_OTEL_SDK_DISABLED=true` | 사용자 지정 OTLP 수집기까지 차단한다. 표준 `OTEL_SDK_DISABLED=true`도 지원하지만 T3 전용 값이 우선한다. `observability`는 관리 정책으로 잠글 수 없다. |
+| `limits.connect=false` | 해당 기기에서 T3 Connect 사용을 제한한다. SSH 접속에는 T3 계정이 필요 없다. |
+| `127.0.0.1` 바인딩 | VM 서비스와 클라이언트 포워드 모두 loopback이다. 키트는 서비스의 T3CODE_TAILSCALE_SERVE도 false로 설정한다. 기존 프록시, 공유기, Tailscale Serve의 포워딩 규칙은 별도로 확인한다. |
+
+모델 요청 시 사용자가 선택한 공급자에는 프롬프트와 작업에 필요한 코드가 전달된다. 로그인, 설치, 업데이트 확인, 활성화한 MCP, 선택적 피드백도 각자의 네트워크를 사용한다. **Settings → Labs → Agent feedback**은 Off로 유지하고 기존 환경의 Sharing & access 설정 및 저장된 경로도 확인한다. opt-out은 방화벽이 아니며 동일 계정으로 실행되는 에이전트는 그 계정의 파일 접근 권한을 갖는다. Linux 아카이브의 SHA-256은 같은 공식 릴리스가 제공하므로 배포 계정과 독립된 서명 검증까지 제공하지 않는다. [텔레메트리](https://t3.codes/docs/telemetry) · [OpenTelemetry 환경 변수 구현](https://github.com/pingdotgg/t3code/blob/v0.1.15/packages/shared/src/otelEnvironment.ts)
+
+## 제거와 데이터
+
+각 PC에서 원격 Environment의 자동 재연결을 끊고 Desktop을 종료한다. 내장 SSH 연결은 서버 제거 후 다시 접속하면 런타임을 재설치할 수 있다. 아래에서 해당 OS의 **한 가지** 제거 방식을 선택한다.
 
 ```bash
-# Ubuntu / macOS: 각 OS 디렉터리에서
-bash uninstall.sh          # 설치 제거, 사용자 데이터 보존
-bash uninstall.sh --purge  # 설치 제거 + 알려진 T3 Code 데이터 삭제
+bash ubuntu/uninstall.sh          # 일반 제거
+bash ubuntu/uninstall.sh --purge  # 데이터 정리 포함
+```
+
+```bash
+bash mac/uninstall.sh
+bash mac/uninstall.sh --purge
 ```
 
 ```powershell
-# Windows 디렉터리에서
-powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -Purge
+.\windows\uninstall.ps1
+.\windows\uninstall.ps1 -Purge
 ```
 
-두 명령 중 원하는 하나만 실행. purge는 DELETE 입력을 요구하며 복구할 수 없다. **대화, 설정, T3 관리 인증, ~/.t3 안의 Git worktree와 미커밋 코드도 삭제될 수 있으니 반드시 먼저 백업/커밋한다.** 일반 프로젝트 디렉터리, ~/.ssh, ~/.codex, 독립 agy 인증 및 CLI는 직접 삭제하지 않는다. Windows의 reparse point는 삭제하지 않고 알려준다. 삭제 대상은 기본 경로이며 다른 채널, 수동 설치, 커스텀 데이터 경로, 다른 nvm 버전의 npm 설치, WSL, Keychain/자격 증명 관리자, 외부 전송 데이터까지 완전 삭제하는 것은 아니다. macOS 정책은 이 키트와 일치할 때만 삭제한다. Windows opt-out 환경 변수와 Ubuntu linger는 재설치 안전성/다른 서비스 보존을 위해 유지한다.
+일반 제거는 사용자 데이터를 보존한다. Purge는 대상 경로를 먼저 보여 주고 `DELETE`를 요구한다. 대화와 첨부물은 먼저 백업한다. macOS는 대상 파일을 휴지통으로 옮긴다. 사용자 지정 경로, 다른 채널, OS 키체인, 기존 Git 프로젝트, 지정하지 않은 런타임과 독립 CLI 인증은 수동 확인 대상이다. 시스템 정책과 linger는 다른 사용자나 서비스도 사용할 수 있어 유지한다. SSH 런타임 재설치에 대비해 로그인 셸의 T3 전용 환경 변수도 유지한다.
 
-## 6. 보안 및 검증 범위
+| 위치 | 내용 |
+| --- | --- |
+| 모든 OS의 사용자 홈 `.t3/userdata/` | 대화 DB `statev2.sqlite`, `settings.json`, `attachments/`, `logs/`, `secrets/`, 공급자 프로필. Desktop에는 `desktop-settings.json`도 있다. |
+| `.t3/worktrees/`, `.t3/caches/`, `.t3/runtime/`, `.t3/ssh-launch/` | Git 작업 사본, 체크아웃/공급자 캐시, 버전별 실행 파일, 내장 SSH 실행 기록. worktree에는 미커밋 코드가 있을 수 있다. |
+| macOS `~/Library/Application Support/t3code-v2/`; Windows `%APPDATA%\t3code-v2\` | Electron 프로필, 저장된 연결 관련 상태와 캐시. 이전 Alpha 프로필이나 다른 채널이 별도로 남을 수 있다. |
+| Ubuntu `~/.config/systemd/user/t3code.service`; macOS `/Library/Application Support/T3Code/policy.json`; Windows `C:\Program Files\T3Code\policy.json` | 사용자 유닛 또는 기기 정책. macOS 관리 프로파일, Windows HKLM 정책과 파일 정책이 동시에 있으면 충돌한다. |
 
-- 공식 텔레메트리 opt-out 적용은 모든 네트워크 통신 차단 또는 바이너리 보안 감사와 동등하지 않다. 공식 에이전트는 각 서비스로 통신한다. 앱의 업데이트/외부 연동 등도 별도 통신할 수 있다.
-- 회사 장비의 관리자 정책과 사용 허가를 확인. 공공정보 프로젝트라도 같은 계정의 인증 파일과 다른 작업에 접근할 수 있다. 가능하면 전용 VM/사용자 및 승인 모드 사용.
-- 설치 스크립트는 공식 배포 스크립트를 임시 파일로 받은 후 실행한다. 배포 스크립트/패키지 자체의 신뢰가 필요하다. 서버 바이너리의 네트워크 분석은 하지 않았다.
-- 문서 확인일: 2026-12-11. Bash 구문 검증만 실제 실행; Ubuntu systemd, macOS, Windows 설치/인증 동작은 실제 기기에서 검증 필요. PowerShell 실행 검증 환경 없음.
+[서버 경로 정의](https://github.com/pingdotgg/t3code/blob/v0.1.15/apps/server/src/config.ts) · [Desktop 프로필 경로](https://github.com/pingdotgg/t3code/blob/v0.1.15/apps/desktop/src/app/DesktopUserData.ts)
 
-## 공식 문서
-- https://t3.codes/docs/install
-- https://t3.codes/docs/background-service
-- https://t3.codes/docs/remote-access
-- https://t3.codes/docs/telemetry
-- https://t3.codes/docs/managed-policy
-- https://t3.codes/docs/providers-antigravity
+## 문제 해결과 검증 범위
+
+- **서버가 기동하지 않을 때**는 `bash ubuntu/manage.sh status`로 유닛과 실제 로그 경로를 확인한다. `logs`는 systemd 상태 전환만 표시한다. 상세 로그는 보통 `~/.t3/userdata/logs/boot-service.log`에 있고 프로젝트 경로나 작업 문맥이 포함될 수 있다. `install.sh`가 복구 디렉터리를 출력하면 기존 설정 사본을 보존하고, 충돌한 설정을 확인한 뒤 재실행한다.
+- **client-only 설정 충돌**이 표시되면 앱을 종료한 상태에서 `~/.t3/userdata/desktop-settings.json`의 다른 키를 보존하고 `localEnvironmentEnabled`만 `false`로 설정한 후 설치를 다시 실행한다. 정책이 충돌하면 기존 파일이나 MDM/GPO를 삭제하지 말고 관리자에게 요청한다.
+- **SSH는 되는데 Desktop이 연결되지 않을 때**는 Ubuntu 서비스 상태와 Desktop에 등록한 SSH 별칭의 사용자부터 확인한다. 별도 SSH 서버가 이미 실행 중이면 해당 Desktop의 SSH 환경에서 서버를 중지한 뒤 Ubuntu 서비스를 시작한다. Windows와 Ubuntu는 기본 버전을 고정하고 macOS는 현행 Homebrew 안정판을 설치하므로 cask가 앞서면 호환성을 다시 확인한다.
+- **Purge가 중단되면** 표시된 경로가 실제 프로젝트이거나 공유 서비스가 사용하는지 확인한다. Ubuntu의 기본 worktrees, macOS와 Windows의 다른 채널 및 공유 경로, gitdir 파일을 쓰는 linked worktree는 별도 백업 대상이다. macOS와 Windows의 `logs`는 경로나 파일 목록만 보여 준다.
+
+| 대상 | 확인한 항목 |
+| --- | --- |
+| Ubuntu | Bash 문법, ShellCheck, 임시 HOME과 모의 systemd에서 반복 설치·제거, 재기동, 고정 버전 복구, 실패/충돌 및 purge 보호. 공식 아카이브의 SHA-256을 대조한 뒤 외부망과 실제 홈이 없는 Linux x64 네임스페이스에서 v0.1.15 서비스 런처 실행. 실제 자식 PID의 환경, loopback 리스너, 로드된 정책, 일회용 코드 사용 시 HTTP 200과 재사용 시 401 확인. v0.1.15 원격 SSH 런처가 기존 PID를 재사용하고, 서비스 중지 후 Bash와 Zsh 로그인 설정을 상속한 별도 서버를 기동하는 경우도 검증했다. |
+| macOS | Bash 문법, ShellCheck, 모의 Homebrew/launchctl로 재설치, 업데이트, 시작, 정책 충돌, 취소, 데이터 보존 확인. |
+| Windows | Linux용 PowerShell 7.4.13 파서, PSScriptAnalyzer 1.24.0, 5.1 호환성 정적 검사, 모의 패키지 설치/업데이트 실패, 재실행, 심볼릭 링크와 Git 데이터 보호 확인. |
+| 실기 검증 필요 | Ubuntu의 실제 systemd와 재부팅 후 복구, Finder/Dock 및 Explorer 환경 상속, Windows PowerShell 5.1 실행, 실기 서명/MDM/GPO/NTFS junction, 두 실제 Desktop에서 SSH 접속, 구독 계정 로그인과 모델 응답. 전체 네트워크 트래픽이나 공급자 바이너리 내부 동작은 감사하지 않았다. |
+
+Ubuntu 일반 사용자로 오프라인 회귀 검사를 다시 실행할 수 있다. 두 번째 명령에는 `bwrap`, `jq`, `curl`, `ss`, `mawk`와 SHA-256 대조 후 풀어 둔 Linux x64 아카이브 디렉터리가 필요하다.
+
+```bash
+bash tests/ubuntu.sh
+bash tests/linux-runtime.sh /path/to/extracted/t3-0.1.15-linux-x64
+```
+
+`tests/linux-runtime.sh`의 두 번째 인수로 해당 릴리스의 `buildRemoteLaunchScript({archiveVersion:"0.1.15"})`가 생성한 셸 파일을 주면 서비스 재사용과 SSH 대체 기동까지 검사한다.
+
+소스 대조 기준은 릴리스 태그와 2026-12-11에 조회한 main `82d0ef70`이다. 예를 들어 main의 `limits.linkedEnvironments`는 이 릴리스에 추가하지 않았다. 문서의 원격 SSH 안내를 실제 배포 버전에 적용할 때는 위 런처의 준비·재사용 순서를 따른다. [태그와 main 스냅샷 차이](https://github.com/pingdotgg/t3code/compare/4a68c84103da3859d8b363a009216590b1b795ed...82d0ef70f0d573d09a022922cf5755ead0723acb)

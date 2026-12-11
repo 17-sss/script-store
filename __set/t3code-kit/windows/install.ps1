@@ -1,13 +1,25 @@
-# Run in PowerShell as your normal Windows user.
-$ErrorActionPreference = 'Stop'
-if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { throw 'Install App Installer (winget) from Microsoft Store first.' }
-# Set before first launch; persist for the current Windows user.
-[Environment]::SetEnvironmentVariable('T3CODE_TELEMETRY_ENABLED', 'false', 'User')
-[Environment]::SetEnvironmentVariable('T3CODE_OTEL_SDK_DISABLED', 'true', 'User')
-$env:T3CODE_TELEMETRY_ENABLED = 'false'
-$env:T3CODE_OTEL_SDK_DISABLED = 'true'
-winget install --id T3Tools.T3Code --exact --source winget --accept-source-agreements --accept-package-agreements
-if ($LASTEXITCODE -ne 0) { throw "winget install returned $LASTEXITCODE. If already installed, check winget list --id T3Tools.T3Code --exact." }
-Write-Host 'Sign out/in to Windows (or restart Explorer) before launching the app so it inherits the new user environment.'
-Write-Host 'Settings > Environments > Add environment > SSH; use your existing SSH alias.'
-Write-Host 'Disable Local environment in Settings > Environments. Do not sign in to T3 Connect.'
+#Requires -Version 5.1
+param([ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.15')
+. "$PSScriptRoot\common.ps1"
+Assert-T3Host
+Assert-T3Closed
+Assert-T3Policy
+Get-Command winget.exe,ssh.exe -CommandType Application -ErrorAction Stop | Out-Null
+foreach ($name in $privacyVariables.Keys) {
+    if ([Environment]::GetEnvironmentVariable($name,'User') -cne $privacyVariables[$name]) {
+        [Environment]::SetEnvironmentVariable($name,$privacyVariables[$name],'User')
+    }
+}
+if (-not (Test-T3Privacy)) {
+    throw 'User privacy settings saved. Sign out of Windows, sign back in, and rerun this script before opening Desktop.'
+}
+$settings = Join-Path (Get-T3Home) 'userdata\desktop-settings.json'
+Assert-T3Path $settings
+if (-not (Test-Path -LiteralPath $settings)) {
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($settings)) | Out-Null
+    $bytes = [Text.Encoding]::UTF8.GetBytes('{"localEnvironmentEnabled":false}')
+    $stream = [IO.File]::Open($settings,'CreateNew','Write','None')
+    try { $stream.Write($bytes,0,$bytes.Length) } finally { $stream.Dispose() }
+}
+Invoke-T3DesktopInstall $Version
+Write-Output 'Desktop: Settings > Environments > Add environment > SSH. Select your Ubuntu SSH alias.'

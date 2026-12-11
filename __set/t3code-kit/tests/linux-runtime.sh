@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Supply an extracted, checksum-verified v0.1.15 Linux release. No host service or network needed.
+set -euo pipefail
+[[ ( $# == 1 || $# == 2 ) && -x $1/t3 && $EUID != 0 ]] || { echo 'Usage (non-root): bash linux-runtime.sh EXTRACTED_RELEASE_DIR [V0.1.15_REMOTE_LAUNCH_SCRIPT]' >&2; exit 2; }
+release=$(realpath -e -- "$1")
+kit=$(cd "$(dirname "$0")/../ubuntu" && pwd)
+ssh_mount=()
+if [[ $# == 2 ]]; then ssh_mount=(--ro-bind "$(realpath -e "$2")" /remote-launch.sh); fi
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir -p "$tmp/etc/t3code"
+printf 'test:x:%s:%s::/home/test:/bin/bash\n' "$(id -u)" "$(id -g)" > "$tmp/etc/passwd"
+printf '%s\n' '{"schemaVersion":1,"organization":"kit-test","limits":{"telemetry":false,"connect":false}}' >"$tmp/etc/t3code/policy.json"
+
+# Ubuntu x64 filesystem layout. The test sees a fresh home, a private PID namespace
+# and loopback only. The parent shell supplies no user profiles or credentials.
+bwrap --unshare-all --die-with-parent --clearenv --setenv HOME /home/test --setenv USER test \
+  --setenv PATH /usr/bin:/bin --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+  --symlink usr/lib64 /lib64 --ro-bind "$tmp/etc" /etc --tmpfs /home --dir /home/test \
+  --ro-bind "$kit" /kit "${ssh_mount[@]}" --ro-bind "$release" /release --proc /proc --dev /dev \
+  --tmpfs /tmp --chdir /home/test /bin/bash -eu -o pipefail <<'TEST'
+umask 077
+# Run the same helper install.sh uses in a clean account, including a repeat install.
+(
+  source /kit/common.sh
+  echo '# existing login settings' > "$HOME/.bash_profile"
+  install_login_privacy
+  cp "$HOME/.bash_profile" /tmp/first
+  install_login_privacy
+  cmp /tmp/first "$HOME/.bash_profile"
+  grep -Fxq '# existing login settings' /tmp/first
+  login_privacy_ready "$(account_login_shell)"
+)
+export T3CODE_HOME="$HOME/.t3" T3_BOOT_SERVICE_UNIT=t3code.service
+runtime="$T3CODE_HOME/runtime/versions/0.1.15"
+mkdir -p "$runtime"
+cp -a /release/. "$runtime/"
+echo 0.1.15 >"$runtime/.install-complete"
+t3="$runtime/t3"
+test "$("$t3" --version)" = 't3 v0.1.15'
+"$t3" policy check /etc/t3code/policy.json >/dev/null
+echo 0.1.15 >"$T3CODE_HOME/runtime/current-version"
+cat >"$T3CODE_HOME/service.env" <<'ENV'
+T3CODE_PORT=3773
+T3CODE_HOST=127.0.0.1
+T3CODE_LAN=false
+T3CODE_TAILSCALE_SERVE=false
+T3CODE_TELEMETRY_ENABLED=false
+T3CODE_OTEL_SDK_DISABLED=true
+ENV
+"$t3" __service-launcher >/tmp/launcher.log 2>&1 &
+launcher=$!
+trap 'kill "$launcher" 2>/dev/null || true' EXIT
+state="$T3CODE_HOME/userdata/server-runtime.json"
+for ((i=0; i<30; i++)); do
+  if [[ -s $state ]] && curl -fsS http://127.0.0.1:3773/ -o /dev/null 2>/dev/null; then break; fi
+  kill -0 "$launcher"
+  sleep 1
+done
+jq -e '.serviceManaged and .serverVersion == "0.1.15" and .port == 3773 and .managedPolicy != null' "$state" >/dev/null
+pid=$(jq -re .pid "$state")
+ssh_launch() {
+  # Desktop execs the account login shell and feeds the launcher to sh on stdin.
+  env -i HOME="$HOME" PATH=/usr/bin:/bin SHELL=/bin/bash USER=test \
+    /bin/bash -lc 'exec sh -s -- fixture' </remote-launch.sh
+}
+if [[ -f /remote-launch.sh ]]; then
+  result=$(ssh_launch)
+  jq -e '.serverKind == "external" and .remotePort == 3773' <<<"$result" >/dev/null
+  [[ $(jq -re .pid "$state") == "$pid" ]]
+fi
+bindings=$(ss -H -lntp 'sport = :3773')
+[[ $(mawk '{print $4}' <<<"$bindings") == 127.0.0.1:3773 && $bindings == *"pid=$pid,"* ]]
+tr '\0' '\n' <"/proc/$pid/environ" >/tmp/env
+grep -Fxq 'T3CODE_TELEMETRY_ENABLED=false' /tmp/env
+grep -Fxq 'T3CODE_OTEL_SDK_DISABLED=true' /tmp/env
+grep -Fxq 'T3CODE_TAILSCALE_SERVE=false' /tmp/env
+"$t3" policy show | grep -F 'loaded this policy.' >/dev/null
+"$t3" auth pairing create --json | jq -ce '{credential}' >/tmp/credential
+pair() {
+  curl -sS -o /tmp/result -w '%{http_code}' -c /tmp/cookies -H 'Content-Type: application/json' \
+    --data-binary @/tmp/credential http://127.0.0.1:3773/api/auth/browser-session
+}
+[[ $(pair) == 200 ]]
+curl -fsS -b /tmp/cookies http://127.0.0.1:3773/api/auth/session | jq -e '.authenticated == true' >/dev/null
+[[ $(pair) == 401 ]]
+if [[ -f /remote-launch.sh ]]; then
+  kill "$launcher"
+  wait "$launcher" || true
+  trap - EXIT
+  result=$(ssh_launch)
+  jq -e '.serverKind == "managed"' <<<"$result" >/dev/null
+  managed=$(jq -re .pid "$state")
+  [[ $managed != "$pid" ]]
+  tr '\0' '\n' <"/proc/$managed/environ" >/tmp/env
+  for setting in T3CODE_TELEMETRY_ENABLED=false T3CODE_OTEL_SDK_DISABLED=true T3CODE_TAILSCALE_SERVE=false; do
+    grep -Fxq "$setting" /tmp/env
+  done
+  "$t3" policy show | grep -F 'loaded this policy.' >/dev/null
+  echo 'PASS: Desktop SSH reused the service and launched a separate privacy-configured runtime after stop'
+fi
+echo 'PASS: service launcher, loopback PID, privacy environment, loaded policy and single-use pairing'
+TEST

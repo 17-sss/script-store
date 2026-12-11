@@ -1,24 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $(uname -s) == Darwin && $EUID -ne 0 ]] || { echo 'Run on macOS as your normal user.'; exit 1; }
-# Use the official managed policy path so Finder/Dock launches also opt out.
-# This is machine-wide; never overwrite another administrator's policy.
-POLICY='/Library/Application Support/T3Code/policy.json'
-CONTENT='{"schemaVersion":1,"organization":"Local T3 Code privacy kit","limits":{"telemetry":false,"connect":false}}'
-command -v brew >/dev/null || { echo 'Install Homebrew first: https://brew.sh'; exit 1; }
-if [[ -e $POLICY || -L $POLICY ]]; then
-  [[ ! -L $POLICY && $(cat "$POLICY") == "$CONTENT" ]] || { echo "Existing policy: $POLICY; ask administrator to merge settings."; exit 1; }
-else
-  # On managed Macs, check with IT first: native MDM policy and file cannot coexist.
-  sudo mkdir -p "$(dirname "$POLICY")"
-  printf '%s\n' "$CONTENT" | sudo tee "$POLICY" >/dev/null
-  sudo chmod 644 "$POLICY"
-fi
-export T3CODE_TELEMETRY_ENABLED=false T3CODE_OTEL_SDK_DISABLED=true
-if brew list --cask t3-code >/dev/null 2>&1; then
-  echo 'T3 Code already installed. Use brew upgrade --cask t3-code to update.'
-else
-  brew install --cask t3-code
-fi
-echo 'Quit/reopen T3 Code. Settings > Environments > Add environment > SSH; use existing alias.'
-echo 'Disable Local environment in Settings > Environments for remote-only use.'
+# shellcheck source=common.sh
+source "$(dirname "$0")/common.sh"
+mac_user
+[[ $# == 0 ]] || fail 'Usage: bash install.sh'
+brew_ready
+command -v ssh >/dev/null || fail 'OpenSSH 클라이언트가 필요합니다.'
+stopped
+default_home
+if [[ -e $app ]] && ! cask_installed; then fail "수동 설치된 앱을 보존합니다: $app"; fi
+install_policy
+install_agent
+prepare_local
+if ! cask_installed; then brew install --cask --appdir=/Applications homebrew/cask/t3-code; fi
+check_app
+check_policy
+check_agent
+check_local
+echo 'Desktop: Settings > Environments > Add environment > SSH (Ubuntu SSH 별칭)'
