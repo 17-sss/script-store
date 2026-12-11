@@ -8,7 +8,7 @@ Assert-T3Host -PolicySetup:($Action -eq 'policy')
 if ($Action -eq 'policy') {
     Assert-T3Path $policyPath
     if (-not (Test-Path -LiteralPath $policyPath) -and -not (Test-Path -LiteralPath $policyKey)) {
-        $json = '{"schemaVersion":1,"organization":"t3code-kit","limits":{"clients":["desktop","local-browser"],"connect":false,"telemetry":false,"updates":{"mode":"off"}}}'
+        $json = '{"schemaVersion":1,"organization":"t3code-kit","limits":{"connect":false,"telemetry":false,"updates":{"mode":"off"}}}'
         $dir = [IO.Path]::GetDirectoryName($policyPath)
         [IO.Directory]::CreateDirectory($dir) | Out-Null
         $bytes = [Text.Encoding]::UTF8.GetBytes($json)
