@@ -13,6 +13,39 @@ if [[ -e $agent ]]; then
   agent_contents | cmp -s - "$agent" || fail "변경된 LaunchAgent를 확인하세요: $agent"
 fi
 
+# Compare filesystem identity so case aliases and APFS-normalized names are handled.
+within() {
+  local child=$1 parent=$2
+  [[ / -ef $parent ]] && return 0
+  while [[ -n $child ]]; do
+    [[ $child -ef $parent ]] && return 0
+    child=${child%/*}
+  done
+  return 1
+}
+check_protected_homes() {
+  local root physical candidate first_link
+  local roots=("$HOME/.ssh" "$HOME/.codex" "$HOME/.gemini")
+  if [[ -n ${CODEX_HOME:-} && $CODEX_HOME != "$HOME/.codex" ]]; then roots+=("$CODEX_HOME"); fi
+  if [[ -n ${GEMINI_HOME:-} && $GEMINI_HOME != "$HOME/.gemini" ]]; then roots+=("$GEMINI_HOME"); fi
+  for root in "${roots[@]}"; do
+    [[ $root == /* ]] || fail '공급자 홈 경로는 절대 경로여야 합니다.'
+    safe_path "$root"
+    [[ -e $root ]] || continue
+    [[ -d $root ]] || fail 'SSH 또는 공급자 홈이 디렉터리가 아닙니다.'
+    physical=$(cd -P -- "$root" && pwd -P)
+    for candidate in "$@"; do
+      if within "$physical" "$candidate" || within "$candidate" "$physical"; then
+        fail "독립 SSH 또는 공급자 설정과 경로가 겹칩니다: $candidate"
+      fi
+    done
+    # A credential may resolve through a chain of links into the Trash set.
+    # Leave such layouts for manual cleanup, without following or reading credentials.
+    first_link=$(find -P "$root" -type l -print -quit) || fail 'SSH 또는 공급자 홈을 검사할 수 없습니다.'
+    [[ -z $first_link ]] || fail 'SSH 또는 공급자 홈에 심볼릭 링크가 있어 Purge를 중단합니다.'
+  done
+}
+
 targets=()
 if [[ ${1:-} == --purge ]]; then
   default_home
@@ -30,27 +63,12 @@ if [[ ${1:-} == --purge ]]; then
     [[ ! -e $path ]] || fail "다른 설치본의 공유 데이터를 확인하세요: $path"
   done
   safe_path "$HOME/.Trash"
-  # A provider home may deliberately live inside a Desktop directory.
-  # Resolve directory links before moving anything to the Trash.
-  protected=()
-  for path in "$HOME/.ssh" "$HOME/.codex" "$HOME/.gemini" "${CODEX_HOME:-$HOME/.codex}" "${GEMINI_HOME:-$HOME/.gemini}"; do
-    if [[ -d $path ]]; then
-      physical=$(cd -P -- "$path" && pwd -P)
-      protected+=("$physical")
-    fi
-  done
   for path in "$HOME/.t3/userdata" "$HOME/.t3/caches" "$HOME/Library/Application Support/t3code-v2" \
     "$HOME/Library/Caches/com.t3tools.t3code" "$HOME/Library/Caches/t3code-updater" \
     "$HOME/Library/HTTPStorages/com.t3tools.t3code" "$HOME/Library/Preferences/com.t3tools.t3code.plist" \
     "$HOME/Library/Saved Application State/com.t3tools.t3code.savedState"; do
     safe_path "$path"
     [[ -e $path ]] || continue
-    if (( ${#protected[@]} )); then
-      for physical in "${protected[@]}"; do
-        [[ $physical != "$path" && $physical != "$path/"* && $path != "$physical/"* ]] ||
-          fail "독립 SSH 또는 공급자 설정과 경로가 겹칩니다: $path"
-      done
-    fi
     # find does not follow symbolic links. Inspect before moving any state.
     markers=$(find "$path" \( -name .git -o -name worktrees -o -name HEAD \) -print -quit) ||
       fail "검사할 수 없는 경로입니다: $path"
@@ -59,6 +77,7 @@ if [[ ${1:-} == --purge ]]; then
     printf '휴지통으로 이동: %s\n' "$path"
   done
   if [[ ${#targets[@]} -gt 0 ]]; then
+    check_protected_homes "${targets[@]}"
     printf '대화와 저장된 연결을 포함합니다. 계속하려면 DELETE 입력: '
     IFS= read -r answer || fail '취소했습니다.'
     [[ $answer == DELETE ]] || fail '취소했습니다.'
