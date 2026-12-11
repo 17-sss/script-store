@@ -23,6 +23,13 @@ umask 077
 # Run the same helper install.sh uses in a clean account, including a repeat install.
 (
   source /kit/common.sh
+  # An early return skips the opt-outs. Failed setup must preserve the file exactly.
+  printf 'export EXISTING_AGENT=keep\nreturn 0' > "$HOME/.bash_profile"
+  chmod 640 "$HOME/.bash_profile"
+  cp "$HOME/.bash_profile" /tmp/before
+  if (install_login_privacy); then echo 'Unexpected login setup success' >&2; exit 1; fi
+  cmp /tmp/before "$HOME/.bash_profile"
+  [[ $(stat -c %a "$HOME/.bash_profile") == 640 ]]
   echo '# existing login settings' > "$HOME/.bash_profile"
   install_login_privacy
   cp "$HOME/.bash_profile" /tmp/first

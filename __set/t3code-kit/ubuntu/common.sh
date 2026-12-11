@@ -156,13 +156,26 @@ install_login_privacy() {
   esac
   plain_path "$profile"
   local line='export T3CODE_TELEMETRY_ENABLED=false T3CODE_OTEL_SDK_DISABLED=true T3CODE_TAILSCALE_SERVE=false'
+  local existed=no size=0 block identity
+  block=$'\n# t3code-kit: Desktop SSH runtime\n'"$line"$'\n'
   if [[ -e $profile ]]; then
     [[ -f $profile && -O $profile && $(stat -c %h "$profile") == 1 ]] || fail "로그인 파일을 직접 확인하세요: $profile"
+    existed=yes
+    size=$(stat -c %s -- "$profile")
+    if grep -Fxq "$line" "$profile"; then
+      fail "기존 T3 설정을 로그인 셸이 읽지 못했습니다. 시작 파일을 확인하세요: $profile"
+    fi
   fi
-  if ! grep -Fxq "$line" "$profile" 2>/dev/null; then
-    (umask 077; printf '\n# t3code-kit: Desktop SSH runtime\n%s\n' "$line" >> "$profile")
+  (umask 077; printf '%s' "$block" >> "$profile")
+  identity=$(stat -c '%d:%i' -- "$profile")
+  login_privacy_ready "$shell" && return 0
+  # A login script or editor can change the file during verification.
+  # Remove only the exact suffix we appended to the same regular file.
+  if [[ ! -L $profile && -f $profile && $(stat -c '%d:%i:%h' -- "$profile") == "$identity:1" ]] &&
+     cmp -s <(tail -c "+$((size + 1))" -- "$profile") <(printf '%s' "$block"); then
+    if [[ $existed == yes ]]; then truncate -s "$size" -- "$profile"; else rm -- "$profile"; fi
   fi
-  login_privacy_ready "$shell" || fail "로그인 셸이 설정을 읽지 않았습니다. 실제 시작 파일을 확인하세요: $profile"
+  fail "로그인 셸이 설정을 읽지 않았습니다. README의 export를 return 또는 exit 앞에 설정하세요: $profile"
 }
 
 render_env() {
