@@ -27,6 +27,35 @@ function Assert-T3Path([string]$Path) {
     catch [System.Management.Automation.ItemNotFoundException] { return }
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Reparse point at $Path. Review manually." }
 }
+function Assert-T3ProfileOutsidePurge([string]$Path,[string[]]$PurgePaths) {
+    if (-not [IO.Path]::IsPathRooted($Path) -or $Path -match '^[A-Za-z]:[^\\/]') {
+        throw 'A protected profile uses a relative path. Review it before purging.'
+    }
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $absolute = [IO.Path]::GetFullPath($Path).TrimEnd($separator)
+    if (-not $absolute -or $absolute -match '^[A-Za-z]:$') { throw 'Protected profile points to the filesystem root.' }
+    Assert-T3Path $absolute
+    foreach ($candidate in $PurgePaths) {
+        if ($absolute -eq $candidate -or $absolute.StartsWith($candidate + $separator, [StringComparison]::OrdinalIgnoreCase) -or
+            $candidate.StartsWith($absolute + $separator, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Purge overlaps independent SSH/provider data at $candidate."
+        }
+    }
+    if (-not (Test-Path -LiteralPath $absolute -PathType Container)) { return }
+    # Windows PowerShell 5.1 cannot resolve every reparse tag. Walk ordinary directories
+    # explicitly, including hidden entries, and stop before following any redirected child.
+    $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push([IO.DirectoryInfo]::new($absolute))
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        foreach ($entry in $directory.EnumerateFileSystemInfos()) {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Reparse point inside protected profile $absolute. Review manually before purging."
+            }
+            if ($entry -is [IO.DirectoryInfo]) { $pending.Push($entry) }
+        }
+    }
+}
 function Assert-T3Policy {
     Assert-T3Path $policyPath
     $file = Test-Path -LiteralPath $policyPath

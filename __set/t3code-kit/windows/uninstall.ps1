@@ -40,19 +40,8 @@ if ($Purge) {
     $profileDir = [Environment]::GetFolderPath('UserProfile')
     $protected = @((Join-Path $profileDir '.ssh'), (Join-Path $profileDir '.codex'),
         (Join-Path $profileDir '.gemini'), $env:CODEX_HOME, $env:GEMINI_HOME)
-    foreach ($dir in $protected) {
-        if (-not $dir) { continue }
-        # With an indirect profile, automatic removal cannot establish ownership.
-        $absolute = [IO.Path]::GetFullPath($dir).TrimEnd([IO.Path]::DirectorySeparatorChar)
-        Assert-T3Path $absolute
-        foreach ($path in $paths) {
-            $separator = [IO.Path]::DirectorySeparatorChar
-            if ($absolute -eq $path -or $absolute.StartsWith($path + $separator, [StringComparison]::OrdinalIgnoreCase) -or
-                $path.StartsWith($absolute + $separator, [StringComparison]::OrdinalIgnoreCase)) {
-                throw "Purge overlaps independent SSH/provider data at $path."
-            }
-        }
-    }
+    $protected = @($protected | Where-Object { $_ } | Select-Object -Unique)
+    foreach ($dir in $protected) { Assert-T3ProfileOutsidePurge $dir $paths }
     if ($task) {
         throw 'A T3 scheduled task exists. Review/remove the standalone service before purging shared data.'
     }
@@ -69,6 +58,7 @@ if (Test-T3Package) {
 if (Test-Path -LiteralPath (Get-T3Exe)) { throw 'Desktop binary still present. Check installed apps before purging.' }
 if ($Purge) {
     Assert-T3Closed
+    foreach ($dir in $protected) { Assert-T3ProfileOutsidePurge $dir $paths }
     foreach ($path in $paths) { Invoke-T3DataPurge $path }
     foreach ($path in $paths) { Invoke-T3DataPurge $path -Apply }
 }
