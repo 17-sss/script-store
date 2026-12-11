@@ -2,6 +2,8 @@
 
 Ubuntu의 일반 사용자 한 계정에서 프로젝트, T3 Code 서버, Codex와 Antigravity를 관리한다. Windows와 macOS에는 Desktop만 설치한다. 각 PC의 Desktop에 기존 OpenSSH 별칭을 한 번 등록하면 T3 Connect 로그인, 공유기 포트 개방, WSL 없이 서버에 연결할 수 있다.
 
+일상적으로는 Ubuntu와 각 PC에서 한 번 설치한 뒤 Desktop에서 저장한 환경을 열면 된다. 키트는 Ubuntu의 공식 설치 스크립트와 `t3 service install`, macOS의 Homebrew, Windows의 winget에 설치를 맡긴다. 키트가 추가하는 부분은 첫 실행 전 개인정보 설정, SSH로 시작하는 서버의 환경, 삭제 전 데이터 보호다. 재설치할 때는 일반 제거만으로 충분하며 Purge는 대화와 T3 전용 공급자 로그인을 지울 때만 사용한다.
+
 2026-12-11 기준 GitHub 최신 안정판은 **v0.1.15** (`4a68c841`)였다. 아래 명령은 저장소의 `__set/t3code-kit`에서 시작한다. 설치 전에 실행 중인 에이전트 작업을 끝내고 Desktop을 종료한다. 기존 조직 정책과 충돌하면 관리자에게 병합을 요청한다. [공식 릴리스](https://github.com/pingdotgg/t3code/releases/tag/v0.1.15) · [공식 설치 문서](https://t3.codes/docs/install)
 
 ## Ubuntu 서버
@@ -74,6 +76,8 @@ winget ID는 `T3Tools.T3Code`이며 기본 검토 버전은 0.1.15다. x64와 AR
 export T3CODE_TELEMETRY_ENABLED=false T3CODE_OTEL_SDK_DISABLED=true T3CODE_TAILSCALE_SERVE=false
 ```
 
+기존 파일이 비대화형 셸에서 일찍 `return`하거나 `exit`하면 끝에 추가한 줄이 실행되지 않는다. 이 경우 설치는 중단되고, 파일에 다른 편집이 없으면 방금 추가한 부분도 되돌린다. 위 설정을 종료문 앞에 두고 다시 실행한다.
+
 ## 구독 계정과 인증 데이터
 
 - **Codex**는 Ubuntu에서 `codex login status`로 확인한다. 필요하면 `codex login`으로 ChatGPT에 로그인한다. Desktop의 원격 **Settings → Providers → Codex → Configure manually**에서 같은 바이너리와 기존 `CODEX_HOME`을 선택한다. 파일 기반 인증은 기본 `~/.codex/auth.json`에, 설정에 따라 OS 자격 증명 저장소에 있을 수 있다. 이 구성에는 T3 관리형 ChatGPT 연결이나 shadow home이 필요 없다. [T3의 Codex 설정](https://github.com/pingdotgg/t3code/blob/v0.1.15/docs/user/providers-codex.md) · [OpenAI 인증](https://developers.openai.com/codex/auth/)
@@ -113,6 +117,8 @@ bash mac/uninstall.sh --purge
 
 일반 제거는 사용자 데이터를 보존한다. Purge는 대상 경로를 먼저 보여 주고 `DELETE`를 요구한다. 대화와 첨부물은 먼저 백업한다. macOS는 대상 파일을 휴지통으로 옮긴다. 사용자 지정 경로, 다른 채널, OS 키체인, 기존 Git 프로젝트, 지정하지 않은 런타임과 독립 CLI 인증은 수동 확인 대상이다. 시스템 정책과 linger는 다른 사용자나 서비스도 사용할 수 있어 유지한다. SSH 런타임 재설치에 대비해 로그인 셸의 T3 전용 환경 변수도 유지한다.
 
+Ubuntu에서는 공식 일반 제거도 `~/.t3/runtime`을 지운다. 독립 CLI의 홈이나 SSH·에이전트 설정의 링크 대상이 삭제 범위와 겹치면 키트가 먼저 중단한다. 사용자 지정 `CODEX_HOME`·`GEMINI_HOME`은 평소와 같은 값으로 내보낸 셸에서 제거한다. macOS·Windows의 선택적 Purge는 보호할 SSH·에이전트 폴더 안에 심볼릭 링크나 Windows reparse point가 있으면 중단한다. 이런 PC에서도 일반 제거로 앱만 지울 수 있다.
+
 | 위치 | 내용 |
 | --- | --- |
 | 모든 OS의 사용자 홈 `.t3/userdata/` | 대화 DB `statev2.sqlite`, `settings.json`, `attachments/`, `logs/`, `secrets/`, 공급자 프로필. Desktop에는 `desktop-settings.json`도 있다. |
@@ -144,5 +150,15 @@ bash tests/linux-runtime.sh /path/to/extracted/t3-0.1.15-linux-x64
 ```
 
 `tests/linux-runtime.sh`의 두 번째 인수로 해당 릴리스의 `buildRemoteLaunchScript({archiveVersion:"0.1.15"})`가 생성한 셸 파일을 주면 서비스 재사용과 SSH 대체 기동까지 검사한다.
+
+Desktop의 인증 파일 보호 검사도 임시 홈 또는 임시 폴더에서 실행한다. macOS 스크립트의 모의 제거는 Linux 일반 사용자로 실행한다. PowerShell 테스트는 Windows에서 파일 심볼릭 링크 생성 권한이 필요하다.
+
+```bash
+bash tests/mac-purge.sh
+```
+
+```powershell
+.\tests\windows-purge.ps1
+```
 
 소스 대조 기준은 릴리스 태그와 2026-12-11에 조회한 main `82d0ef70`이다. 예를 들어 main의 `limits.linkedEnvironments`는 이 릴리스에 추가하지 않았다. 문서의 원격 SSH 안내를 실제 배포 버전에 적용할 때는 위 런처의 준비·재사용 순서를 따른다. [태그와 main 스냅샷 차이](https://github.com/pingdotgg/t3code/compare/4a68c84103da3859d8b363a009216590b1b795ed...82d0ef70f0d573d09a022922cf5755ead0723acb)
