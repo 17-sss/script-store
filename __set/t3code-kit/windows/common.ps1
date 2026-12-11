@@ -107,7 +107,8 @@ function Get-T3Home {
     return $base
 }
 function Test-T3Package {
-    & winget.exe list @packageArgs | Out-Host
+    # This probe needs only the exit code. Keep localized tables out of the PS 5.1 pipeline.
+    & winget.exe list @packageArgs > $null
     if ($LASTEXITCODE -eq 0) { return $true }
     if ($LASTEXITCODE -eq -1978335212) { return $false } # 0x8A150014 NO_APPLICATIONS_FOUND
     throw "winget list failed ($LASTEXITCODE)."
