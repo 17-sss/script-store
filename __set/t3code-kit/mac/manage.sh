@@ -19,7 +19,7 @@ case ${1:-status} in
       update)
         stopped
         cask_installed || fail '설치 후 업데이트하세요.'
-        brew upgrade --cask --greedy --appdir=/Applications homebrew/cask/t3-code
+        install_target_cask upgrade
         check_app; check_policy; check_agent; check_local ;;
       start) check_app; T3CODE_OTEL_SDK_DISABLED=true open -a "$app" ;;
       *)

@@ -1,6 +1,8 @@
 #Requires -Version 5.1
-param([ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.15')
+param([ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version)
 . "$PSScriptRoot\common.ps1"
+if ($Version -and $Version -ne $kitVersion) { throw "This kit requires Desktop $kitVersion." }
+$Version = $kitVersion
 Assert-T3Host
 Assert-T3Closed
 Assert-T3Policy

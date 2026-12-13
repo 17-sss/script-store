@@ -1,9 +1,11 @@
 #Requires -Version 5.1
 param(
     [ValidateSet('status','check','logs','update','policy')][string]$Action = 'status',
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.15'
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version
 )
 . "$PSScriptRoot\common.ps1"
+if ($Version -and $Version -ne $kitVersion) { throw "This kit requires Desktop $kitVersion." }
+$Version = $kitVersion
 Assert-T3Host -PolicySetup:($Action -eq 'policy')
 if ($Action -eq 'policy') {
     Assert-T3Path $policyPath
@@ -39,7 +41,7 @@ Write-Output 'Managed policy: telemetry off, Connect off.'
 if ($Action -eq 'check') {
     Get-Command ssh.exe -CommandType Application -ErrorAction Stop | Out-Null
     if (-not $installed -or -not $privacy) { throw 'Client check failed. Run install.ps1.' }
-    if ([version](Get-T3Version) -lt [version]'0.1.15') { throw 'Update Desktop to the reviewed release.' }
+    if ((Get-T3Version) -ne $kitVersion) { throw "Desktop must match kit version $kitVersion." }
     Assert-T3ClientConfig
     Assert-T3Signature
 }

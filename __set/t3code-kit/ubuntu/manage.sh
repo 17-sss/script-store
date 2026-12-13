@@ -2,7 +2,7 @@
 set -euo pipefail
 # shellcheck source=common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
-[[ $# -le 1 ]] || fail 'manage.sh [start|stop|restart|status|logs|check]'
+[[ $# -le 1 ]] || fail 'manage.sh [start|stop|restart|status|logs|check|update]'
 case ${1:-status} in
   check) login_privacy_ready "$(account_login_shell)" || fail 'SSH 로그인 셸의 개인정보 설정을 확인하세요.'; require_t3; service_check ;;
   status) require_t3; check_unit; "$T3" service status ;;
@@ -24,6 +24,6 @@ PYCODE
     systemctl --user "$1" "$UNIT"
     if ! (wait_for_service); then systemctl --user stop "$UNIT"; exit 1; fi
     ;;
-  update) fail '고정 버전 복구는 bash ubuntu/install.sh를 사용하세요.' ;;
-  *) echo 'manage.sh [start|stop|restart|status|logs|check]' >&2; exit 2 ;;
+  update) exec bash "$(dirname -- "${BASH_SOURCE[0]}")/install.sh" ;;
+  *) echo 'manage.sh [start|stop|restart|status|logs|check|update]' >&2; exit 2 ;;
 esac

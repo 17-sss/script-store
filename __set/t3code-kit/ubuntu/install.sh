@@ -39,7 +39,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 # Keep the reviewed installer immutable. It verifies its release archive against SHA256SUMS.
 curl --proto '=https' --proto-redir '=https' -fsSL \
-  'https://raw.githubusercontent.com/pingdotgg/t3code/4a68c84103da3859d8b363a009216590b1b795ed/scripts/install.sh' -o "$tmp/install.sh"
+  'https://raw.githubusercontent.com/pingdotgg/t3code/64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff/scripts/install.sh' -o "$tmp/install.sh"
 (cd "$tmp" && echo '75c20796ae20c569d5b33c9b28a06b7051db98092ca7d19d665384b04b7f8d33  install.sh' | sha256sum -c -)
 
 if [[ ! -e $POLICY && ! -L $POLICY ]]; then

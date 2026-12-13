@@ -6,6 +6,8 @@ $policyPath = 'C:\Program Files\T3Code\policy.json'
 $policyKey = 'HKLM:\SOFTWARE\Policies\T3Tools\T3Code'
 $privacyVariables = @{ T3CODE_TELEMETRY_ENABLED = 'false'; T3CODE_OTEL_SDK_DISABLED = 'true' }
 $packageArgs = @('--id','T3Tools.T3Code','--exact','--source','winget','--scope','user','--accept-source-agreements','--disable-interactivity')
+$kitVersion = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../VERSION')).Trim()
+if ($kitVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid kit VERSION file.' }
 function Assert-T3Host([switch]$PolicySetup) {
     if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess) {
         throw 'Use 64-bit PowerShell on Windows.'
@@ -136,7 +138,7 @@ function Assert-T3Signature {
     Write-Output "Desktop Authenticode: Valid ($($signature.SignerCertificate.Subject))"
 }
 function Invoke-T3DesktopInstall([string]$Version) {
-    if ([version]$Version -lt [version]'0.1.15') { throw 'This kit requires v0.1.15 or newer.' }
+    if ($Version -ne $kitVersion) { throw "This kit requires Desktop $kitVersion." }
     Assert-T3Closed
     Assert-T3Policy
     if (-not (Test-T3Privacy)) { throw 'Run install.ps1 and follow its sign-in instructions first.' }
@@ -146,7 +148,7 @@ function Invoke-T3DesktopInstall([string]$Version) {
     if (Test-T3Package) {
         $current = Get-T3Version
         if ($current -eq $Version) { Assert-T3Signature; Write-Output "Desktop $current already installed."; return }
-        if ([version]$current -gt [version]$Version) { throw "Desktop $current is newer. Specify the installed or target version explicitly." }
+        if ([version]$current -gt [version]$Version) { throw "Desktop $current is newer. Use a matching kit on all machines." }
         $operation = 'upgrade'
     }
     & winget.exe $operation @packageArgs --version $Version --silent --accept-package-agreements

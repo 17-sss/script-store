@@ -20,7 +20,7 @@ if [[ -e $app ]] && ! cask_installed; then fail "수동 설치된 앱을 보존�
 install_policy
 install_agent
 prepare_local
-if ! cask_installed; then brew install --cask --appdir=/Applications homebrew/cask/t3-code; fi
+if cask_installed; then install_target_cask upgrade; else install_target_cask install; fi
 check_app
 check_policy
 check_agent

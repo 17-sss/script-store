@@ -4,7 +4,9 @@ set -euo pipefail
 fail() { echo "$*" >&2; exit 1; }
 [[ $(uname -s) == Linux && $EUID != 0 ]] || fail 'Ubuntu 일반 사용자로 실행하세요.'
 [[ $HOME =~ ^/[a-zA-Z0-9_./+-]+$ && $HOME != / && $(realpath -e -- "$HOME") == "$HOME" ]] || fail '기본 홈 경로를 확인하세요.'
-VERSION=0.1.15
+VERSION=$(cat "$(dirname -- "${BASH_SOURCE[0]}")/../VERSION") || fail '키트 전체를 VERSION 파일과 함께 복사하세요.'
+VERSION=${VERSION%$'\r'}
+[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '잘못된 VERSION 파일입니다.'
 T3_HOME="$HOME/.t3"
 BIN="$HOME/.local/bin/t3"
 UNIT=t3code.service

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Supply an extracted, checksum-verified v0.1.15 Linux release. No host service or network needed.
+# Supply an extracted, checksum-verified Linux release. No host service or network needed.
 set -euo pipefail
-[[ ( $# == 1 || $# == 2 ) && -x $1/t3 && $EUID != 0 ]] || { echo 'Usage (non-root): bash linux-runtime.sh EXTRACTED_RELEASE_DIR [V0.1.15_REMOTE_LAUNCH_SCRIPT]' >&2; exit 2; }
+[[ ( $# == 1 || $# == 2 ) && -x $1/t3 && $EUID != 0 ]] || { echo 'Usage (non-root): bash linux-runtime.sh EXTRACTED_RELEASE_DIR [REMOTE_LAUNCH_SCRIPT]' >&2; exit 2; }
 release=$(realpath -e -- "$1")
 kit=$(cd "$(dirname "$0")/../ubuntu" && pwd)
 ssh_mount=()
@@ -17,7 +17,7 @@ printf '%s\n' '{"schemaVersion":1,"organization":"kit-test","limits":{"telemetry
 bwrap --unshare-all --die-with-parent --clearenv --setenv HOME /home/test --setenv USER test \
   --setenv PATH /usr/bin:/bin --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
   --symlink usr/lib64 /lib64 --ro-bind "$tmp/etc" /etc --tmpfs /home --dir /home/test \
-  --ro-bind "$kit" /kit "${ssh_mount[@]}" --ro-bind "$release" /release --proc /proc --dev /dev \
+  --ro-bind "$kit/../VERSION" /VERSION --ro-bind "$kit" /kit "${ssh_mount[@]}" --ro-bind "$release" /release --proc /proc --dev /dev \
   --tmpfs /tmp --chdir /home/test /bin/bash -eu -o pipefail <<'TEST'
 umask 077
 # Run the same helper install.sh uses in a clean account, including a repeat install.
@@ -39,14 +39,15 @@ umask 077
   login_privacy_ready "$(account_login_shell)"
 )
 export T3CODE_HOME="$HOME/.t3" T3_BOOT_SERVICE_UNIT=t3code.service
-runtime="$T3CODE_HOME/runtime/versions/0.1.15"
+version=$(tr -d '\r' </VERSION)
+runtime="$T3CODE_HOME/runtime/versions/$version"
 mkdir -p "$runtime"
 cp -a /release/. "$runtime/"
-echo 0.1.15 >"$runtime/.install-complete"
+echo "$version" >"$runtime/.install-complete"
 t3="$runtime/t3"
-test "$("$t3" --version)" = 't3 v0.1.15'
+test "$("$t3" --version)" = "t3 v$version"
 "$t3" policy check /etc/t3code/policy.json >/dev/null
-echo 0.1.15 >"$T3CODE_HOME/runtime/current-version"
+echo "$version" >"$T3CODE_HOME/runtime/current-version"
 cat >"$T3CODE_HOME/service.env" <<'ENV'
 T3CODE_PORT=3773
 T3CODE_HOST=127.0.0.1
@@ -64,7 +65,7 @@ for ((i=0; i<30; i++)); do
   kill -0 "$launcher"
   sleep 1
 done
-jq -e '.serviceManaged and .serverVersion == "0.1.15" and .port == 3773 and .managedPolicy != null' "$state" >/dev/null
+jq -e --arg version "$version" '.serviceManaged and .serverVersion == $version and .port == 3773 and .managedPolicy != null' "$state" >/dev/null
 pid=$(jq -re .pid "$state")
 ssh_launch() {
   # Desktop execs the account login shell and feeds the launcher to sh on stdin.

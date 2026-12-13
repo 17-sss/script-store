@@ -10,6 +10,9 @@ agent="$HOME/Library/LaunchAgents/$label.plist"
 settings="$HOME/.t3/userdata/desktop-settings.json"
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+VERSION=$(cat "$(dirname -- "${BASH_SOURCE[0]}")/../VERSION") || fail '키트 전체를 VERSION 파일과 함께 복사하세요.'
+VERSION=${VERSION%$'\r'}
+[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '잘못된 VERSION 파일입니다.'
 mac_user() {
   [[ $(uname -s) == Darwin && $EUID != 0 ]] || fail 'macOS 일반 사용자로 실행하세요.'
   [[ $HOME == /* && $HOME != / ]] || fail '사용자 홈 경로를 확인하세요.'
@@ -160,8 +163,24 @@ check_app() {
   local version
   version=$(app_version)
   printf 'Desktop %s\n' "$version"
-  # Existing cask installs may predate the audited privacy changes.
-  [[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || fail '안정판 버전을 확인하세요.'
-  (( 10#${BASH_REMATCH[1]} > 0 || 10#${BASH_REMATCH[2]} > 1 || (10#${BASH_REMATCH[2]} == 1 && 10#${BASH_REMATCH[3]} >= 15) )) ||
-    fail 'Desktop 0.1.15 이상이 필요합니다. manage.sh update를 실행하세요.'
+  [[ $version == "$VERSION" ]] || fail "키트 대상은 $VERSION, 설치된 Desktop은 $version 입니다."
+}
+install_target_cask() {
+  local operation=$1 available current
+  if [[ -d $app ]]; then
+    current=$(app_version)
+    [[ $current != "$VERSION" ]] || return 0
+    [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Desktop 버전을 확인하세요.'
+    [[ $(printf '%s\n' "$current" "$VERSION" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1) == "$current" ]] ||
+      fail "설치된 Desktop $current 버전이 키트 $VERSION 보다 높아 유지합니다."
+  fi
+  export HOMEBREW_NO_AUTO_UPDATE=1
+  available=$(brew info --cask --json=v2 homebrew/cask/t3-code | plutil -extract casks.0.version raw -o - -)
+  [[ $available == "$VERSION" ]] ||
+    fail "Homebrew 제공 버전 $available, 키트 목표 $VERSION. 세 기기에 같은 버전의 키트를 사용하세요."
+  if [[ $operation == install ]]; then
+    brew install --cask --appdir=/Applications homebrew/cask/t3-code
+  else
+    brew upgrade --cask --greedy --appdir=/Applications homebrew/cask/t3-code
+  fi
 }
