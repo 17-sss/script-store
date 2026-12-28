@@ -109,6 +109,7 @@ class Recovery(unittest.TestCase):
 
         peers = {ip: {'Online': True} for ip in cfg.peers}
         with tempfile.TemporaryDirectory() as d, patch.object(c, 'STATE', Path(d)/'state.json'), \
+                patch.object(c, 'disco_probe', return_value='ok'), \
                 patch.object(c, 'run', fake), patch.object(c, 'snapshot', return_value=(LOCAL, peers)), \
                 patch.object(c.incident, 'telemetry', fake_telemetry), \
                 patch.object(c.incident, 'collect', return_value={'journal': None}), \
@@ -193,6 +194,150 @@ class Recovery(unittest.TestCase):
             self.assertTrue(json.loads(c.STATE.read_text())['locked'])
             self.assertTrue(json.loads((folder/'5600.json').read_text())['locked'])
 
+    def test_sleep_or_power_off_is_not_a_restart_signal(self):
+        for ips in ((M,), (M, P)):
+            for result in ('timeout', 'unknown'):
+                with self.timer(c.Settings(ips)) as (tick, folder, calls), \
+                        patch.object(c, 'disco_probe', return_value=result):
+                    for n in range(5):
+                        tick(5000+n*60, *(['timeout'] * len(ips)))
+                    self.assertFalse(calls)
+                    state = json.loads(c.STATE.read_text())
+                    self.assertEqual(state['count'], 0)
+                    self.assertEqual(state['history'][-1]['peers'][0]['disco'], result)
+                    self.assertEqual(json.loads((folder/'5000.json').read_text())['restart'], 'not_requested')
+
+    def test_disco_requires_response_from_requested_address(self):
+        for addr, expected in ((M, 'ok'), (P, 'unknown')):
+            pong = f'pong from test ({addr}, 123) via DERP(test) in 40ms'
+            with patch.object(c, 'run', return_value=CompletedProcess([], 0, pong, '')):
+                self.assertEqual(c.disco_probe(M), expected)
+        with patch.object(c, 'run', side_effect=TimeoutExpired('private', 4)):
+            self.assertEqual(c.disco_probe(M), 'unknown')
+
+    def test_unmonitored_windows_session_blocks_restart(self):
+        tcp = SOCKET + f'\nESTAB 0 0 [::ffff:{LOCAL}]:22 [::ffff:{P}]:45678'
+        with self.timer(c.Settings((M,))) as (tick, folder, calls), \
+                patch.object(c, 'run', return_value=CompletedProcess([], 0, tcp)) as run:
+            for t in (5000, 5060, 5120):
+                tick(t, 'timeout')
+            self.assertEqual(run.call_count, 3)
+            state = json.loads(c.STATE.read_text())
+            self.assertTrue(state['history'][-1]['other_ssh'])
+            self.assertEqual(state['count'], 0)
+
+    def test_ssh_changes_during_final_probe_cancel_restart(self):
+        for updated in ('', SOCKET + f'\nESTAB 0 0 {LOCAL}:22 {P}:45678'):
+            with self.subTest(updated=updated), self.timer(c.Settings((M,))) as (tick, folder, calls):
+                tick(5000, 'timeout')
+                tick(5060, 'timeout')
+                def inspect(*args, **kwargs):
+                    self.assertEqual(args[0], 'ss')
+                    return CompletedProcess(args, 0, updated if disco.called else SOCKET)
+                with patch.object(c, 'disco_probe', return_value='ok') as disco, \
+                        patch.object(c, 'run', side_effect=inspect):
+                    tick(5120, 'timeout')
+                state = json.loads(c.STATE.read_text())
+                self.assertEqual(state['count'], 0)
+                self.assertEqual(state['attempts'], [])
+                self.assertFalse(calls)
+
+    def test_socket_inspection_failure_blocks_multi_peer_recovery(self):
+        with self.timer(c.Settings((M, P))) as (tick, folder, calls):
+            for t in (5000, 5060):
+                tick(t, 'timeout', 'timeout')
+            with patch.object(c, 'run', side_effect=OSError()), self.assertRaises(SystemExit):
+                tick(5120, 'timeout', 'timeout')
+            state = json.loads(c.STATE.read_text())
+            self.assertEqual(state['count'], 0)
+            self.assertEqual(state['last_check_ok'], 5060)
+            self.assertEqual(state['history'][-1]['errors'], {'ss': 'OSError'})
+            self.assertFalse(calls)
+
+    def test_offline_pc_does_not_block_awake_stalled_peer(self):
+        peers = {P: {'Online': False}, M: {'Online': True}}
+        with self.timer(c.Settings((P, M))) as (tick, folder, calls), \
+                patch.object(c, 'snapshot', return_value=(LOCAL, peers)), \
+                patch.object(c, 'disco_probe', return_value='ok') as disco:
+            for t in (5000, 5060, 5120):
+                tick(t, 'timeout')
+            self.assertEqual(len(calls), 1)
+            self.assertEqual([call.args for call in disco.call_args_list], [(M,)] * 3)
+            report = json.loads((folder/'5000.json').read_text())
+            self.assertEqual(report['first']['peers'][0]['tsmp'], 'offline')
+            self.assertEqual(report['first']['peers'][1]['disco'], 'ok')
+
+    def test_upgrade_does_not_reuse_unverified_timeouts(self):
+        with self.timer(c.Settings((M,))) as (tick, folder, calls):
+            c.STATE.write_text(json.dumps({'policy': [LOCAL, M, 22, 3, 30],
+                                           'count': 2, 'at': 4940, 'reason': 'ssh-' + M}))
+            tick(5000, 'timeout')
+            self.assertFalse(calls)
+            self.assertEqual(json.loads(c.STATE.read_text())['count'], 1)
+
+    def test_sleep_interrupts_failure_streak(self):
+        with self.timer(c.Settings((M,))) as (tick, folder, calls):
+            tick(5000, 'timeout')
+            tick(5060, 'timeout')
+            with patch.object(c, 'disco_probe', return_value='timeout'):
+                tick(5120, 'timeout')
+            tick(5180, 'timeout')
+            tick(5240, 'timeout')
+            self.assertFalse(calls)
+            tick(5300, 'timeout')
+            self.assertEqual(len(calls), 1)
+
+    def test_renewed_stall_after_missed_recovery(self):
+        # Relative times and synthetic counters matching the observed outage.
+        with self.timer(c.Settings((M,))) as (tick, folder, calls):
+            for t in (5000, 5062, 5124, 5186, 5248, 5310, 5372):
+                tick(t, 'timeout')
+            self.assertEqual(len(calls), 1)
+            with patch.object(c, 'snapshot', return_value=(LOCAL, {M: {'Online': False}})):
+                tick(7000)
+            peer = {'Online': True, 'RxBytes': 125, 'LastHandshake': c.incident.utc(8651)}
+            with patch.object(c, 'snapshot', return_value=(LOCAL, {M: peer})):
+                for t in (8708, 8769, 8831, 8893, 8955, 9017, 13000, 13060, 13120):
+                    peer['TxBytes'] = t
+                    with patch.object(c, 'stalled', return_value={M} if t >= 8831 else set()):
+                        tick(t, 'timeout')
+                    self.assertEqual(len(calls), 1 if t < 8955 else 2)
+            report = json.loads((folder/'8708.json').read_text())
+            self.assertEqual(report['retry_reason'], 'renewed_ssh_stall')
+            self.assertEqual(report['triggered_at'], c.incident.utc(8955))
+            tick(13180, 'ok')
+            self.assertFalse(json.loads(c.STATE.read_text())['locked'])
+
+    def test_renewed_stall_requires_fresh_one_way_traffic(self):
+        row = {'RxBytes': 7, 'TxBytes': 9, 'last_handshake': c.incident.utc(5050)}
+        def allowed(now=6800, **changes):
+            current = dict(row, TxBytes=10)
+            current.update(changes)
+            history = [{'peers': [row]}, {'peers': [current]}]
+            return c.renewed_stall({'retry_after_success': 5000, 'history': history}, now, 1, 0)
+        self.assertTrue(allowed())
+        self.assertFalse(allowed(6799))
+        self.assertFalse(allowed(RxBytes=8))
+        self.assertFalse(allowed(TxBytes=9))
+        self.assertFalse(allowed(last_handshake=c.incident.utc(6800)))
+        row['last_handshake'] = c.incident.utc(4999)
+        self.assertFalse(allowed())
+        del row['last_handshake']
+        self.assertFalse(allowed())
+
+    def test_rolling_hour_limit_survives_healthy_checks(self):
+        state = {}
+        def tick(t, result='timeout'):
+            return c.evaluate(state, {M: result}, {M}, t, 2, 1)
+        for t in (5000, 5180):
+            self.assertFalse(tick(t))
+            self.assertTrue(tick(t+60))
+            tick(t+120, 'ok')
+        self.assertFalse(tick(5360))
+        self.assertFalse(tick(5420))
+        self.assertFalse(tick(8600))
+        self.assertTrue(tick(8660))
+
     def test_guard(self):
         for reply in ('offline', 'unknown', 'ok', 'timeout'):
             state = {}
@@ -275,6 +420,7 @@ class Recovery(unittest.TestCase):
             with self.subTest(expected), tempfile.TemporaryDirectory() as d, \
                     patch.object(c, 'STATE', Path(d) / 'state.json'), \
                     patch.object(c, 'snapshot', return_value=(LOCAL, {M: {'Online': True}})), \
+                    patch.object(c, 'disco_probe', return_value='ok'), \
                     patch.object(c, 'probe', return_value='timeout'), \
                     patch.object(c.incident, 'collect', return_value={}), \
                     patch.object(c.incident, 'telemetry', fake_telemetry), \
@@ -311,6 +457,8 @@ class Recovery(unittest.TestCase):
             if args[0] == 'ss':
                 return CompletedProcess(args, 0, '')
             if args[:2] == ('tailscale', 'ping'):
+                if '--tsmp' not in args:
+                    return CompletedProcess(args, 0, f'pong from test ({args[-1]}) via DERP(test) in 10ms', '')
                 return CompletedProcess(args, 1, f'ping "{args[-1]}" timed out', 'no reply')
             if args[:2] == ('systemctl', 'try-restart'):
                 calls.append(args)
@@ -338,6 +486,8 @@ class Recovery(unittest.TestCase):
             if args[0] == 'ss':
                 return CompletedProcess(args, 0, SOCKET, '')
             if args[0] == 'tailscale':
+                if '--tsmp' not in args:
+                    return CompletedProcess(args, 0, f'pong from test ({args[-1]}) via DERP(test) in 10ms', '')
                 return CompletedProcess(args, 1, f'ping "{M}" timed out', 'no reply')
             if args[0] == 'systemctl':
                 before = json.loads(report.read_text())

@@ -1,6 +1,7 @@
 """시스템 서비스에서 인자 없이 실행할 때만 복구한다."""
 import configparser
 from dataclasses import dataclass
+from datetime import datetime
 import ipaddress
 import json
 from pathlib import Path
@@ -142,25 +143,81 @@ def probe(addr, details=None):
     return 'unknown'
 
 
+def disco_probe(addr):
+    """A peer marked Online may have gone to sleep since the last map update."""
+    try:
+        result = run('tailscale', 'ping', '--c=1', '--until-direct=false', '--timeout=2s', addr, timeout=4)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 'unknown'
+    response = result.stdout.strip()
+    if result.returncode == 0 and re.fullmatch(
+            rf'pong from .+ \({re.escape(addr)}(?:, [0-9]+)?\) via .+ in .+', response):
+        return 'ok'
+    if result.returncode == 1 and response == f'ping "{addr}" timed out':
+        return 'timeout'
+    return 'unknown'
+
+
+def other_ssh(output, local, port, ips):
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[0] == 'ESTAB' and endpoint(fields[3]) == (local, str(port)):
+            if endpoint(fields[4])[0] not in ips:
+                return True
+    return False
+
+
+def renewed_stall(state, now, cooldown_minutes, index):
+    """Require evidence of traffic after the restart, then a fresh one-way stall."""
+    if now - state['retry_after_success'] < max(30, cooldown_minutes) * 60:
+        return False
+    history = state.get('history', [])
+    if len(history) < 2 or any(len(s.get('peers', [])) <= index for s in history[-2:]):
+        return False
+    previous, current = (sample['peers'][index] for sample in history[-2:])
+    stamp = current.get('last_handshake')
+    if (not stamp or stamp != previous.get('last_handshake')
+            or 'TxBytes' not in previous or 'TxBytes' not in current):
+        return False
+    handshake = datetime.fromisoformat(stamp)
+    return (handshake.tzinfo is not None and state['retry_after_success'] < handshake.timestamp() <= now
+            and current.get('RxBytes', 0) > 0 and current['RxBytes'] == previous.get('RxBytes')
+            and current['TxBytes'] > previous['TxBytes'])
+
+
 def evaluate(state, results, stuck, now, failures=3, cooldown_minutes=30):
     # Never count missed timer intervals, offline clients or CLI errors as outages.
     if 'ok' in results.values():
         state['locked'] = False
         state.pop('retry', None)
+        state.pop('retry_after_success', None)
     failed = {a for a, result in results.items() if result == 'timeout'}
     reason = ''
     if len(failed) == len(results) >= 2:
         reason = 'all'
     elif failed & stuck and set(results.values()) <= {'timeout', 'offline'}:
         reason = 'ssh-' + sorted(failed & stuck)[0]
+    renewed = state.get('retry_after_success', False)
+    if renewed and reason:
+        if reason != state.get('retry') or not reason.startswith('ssh-'):
+            reason = ''
+        elif not renewed_stall(state, now, cooldown_minutes, list(results).index(reason[4:])):
+            reason = ''
     consecutive = (state.get('reason') == reason and 40 <= now - state.get('at', 0) <= 100)
     count = (state.get('count', 0) + 1 if consecutive else 1) if reason else 0
     state.update(reason=reason, at=now, count=count)
-    if count < failures or ('last' in state and now - state['last'] < cooldown_minutes * 60):
+    attempts = state.get('attempts', [state['last']] if 'last' in state else [])
+    state['attempts'] = [t for t in attempts if now - t < 3600]
+    if len(state['attempts']) >= 2:
+        return False
+    threshold = max(3, failures) if renewed else failures
+    if count < threshold or ('last' in state and now - state['last'] < cooldown_minutes * 60):
         return False
     if state.get('locked') and state.get('retry') != reason:
         return False
+    state['attempts'].append(now)
     state['retried'] = bool(state.get('locked'))
+    state['renewed_stall'] = bool(state.pop('retry_after_success', None))
     state.pop('retry', None)
     state.update(locked=True, last=now, count=0)
     return True
@@ -186,13 +243,17 @@ def attempt(state, path, report):
         report['restart'] = 'command_error'
         raise
     finally:
-        report['command_finished_at'] = incident.utc(time.time())
+        finished = time.time()
+        report['command_finished_at'] = incident.utc(finished)
         incident.save(path, report)
         print('restart:', report['restart'], flush=True)
         # A timeout or killed systemctl can leave a restart job running.
-        if not state['retried'] and (report['restart'] == 'command_error'
-                                     or report.get('returncode', 0) > 0):
+        failed = report['restart'] == 'command_error' or report.get('returncode', 0) > 0
+        renewed = report['restart'] == 'command_ok' and state['reason'].startswith('ssh-')
+        if not state['retried'] and (failed or renewed):
             state['retry'] = state['reason']
+            if renewed:
+                state['retry_after_success'] = finished
             persist(state)
 
 
@@ -207,13 +268,26 @@ def main(mode, cfg):
         return
     state = json.loads(STATE.read_text()) if mode == 'timer' and STATE.exists() else {}
     errors, sockets = {}, {}
+    details = {a: {} for a in ips}
+    results = {}
     stage = 'status'
     try:
         local, peers = snapshot(ips)
+        for a, p in peers.items():
+            if type(p.get('Online')) is not bool:
+                results[a] = 'unknown'
+                details[a]['error'] = 'missing_online'
+            else:
+                results[a] = probe(a, details[a]) if p['Online'] else 'offline'
+            if results[a] == 'timeout':
+                details[a]['disco'] = disco_probe(a)
+
+        # Reconnection or a new SSH login can occur while sequential probes run.
         stage = 'ss'
         tcp = run('ss', '-Htin', f'sport = :{cfg.ssh_port}')
         tcp.check_returncode()
         stuck = stalled(tcp.stdout, local, ips, cfg.ssh_port, sockets)
+        unmonitored = other_ssh(tcp.stdout, local, cfg.ssh_port, ips)
     except (SystemExit, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         if mode != 'timer':
             raise
@@ -221,59 +295,66 @@ def main(mode, cfg):
         if stage == 'status':
             local = (state.get('policy') or [None])[0]
             peers = {a: {} for a in ips}
-        stuck, sockets = set(), {}
-    details = {a: {} for a in ips}
-    results = {}
+            results = dict.fromkeys(ips, 'unknown')
+        stuck, sockets, unmonitored = set(), {}, False
     for index, (a, p) in enumerate(peers.items(), 1):
-        if errors or type(p.get('Online')) is not bool:
-            results[a] = 'unknown'
-            if not errors:
-                details[a]['error'] = 'missing_online'
-        else:
-            results[a] = probe(a, details[a]) if p['Online'] else 'offline'
-        print('peer', index, results[a], 'ssh_stalled=', a in stuck, 'direct=', bool(p.get('CurAddr')),
+        print('peer', index, results[a], 'ssh_stalled=', a in stuck, 'disco=', details[a].get('disco', '-'),
+              'direct=', bool(p.get('CurAddr')),
               'relay=', p.get('Relay'), 'rx=', p.get('RxBytes'), 'tx=', p.get('TxBytes'),
               'handshake=', p.get('LastHandshake'))
     if mode == 'check':
         return
-    record(state, cfg, local, peers, results, details, sockets, stuck, errors)
+    record(state, cfg, local, peers, results, details, sockets, stuck, errors, unmonitored)
     if cfg.max_reports:
         incident.trim(STATE.parent / 'incidents', state, cfg.max_reports)
     if errors:
         raise SystemExit('검사 실패: ' + stage + ' ' + errors[stage])
 
 
-def record(state, cfg, local, peers, results, details, sockets, stuck, errors):
+def record(state, cfg, local, peers, results, details, sockets, stuck, errors, unmonitored):
     policy = [local, *cfg.peers, cfg.ssh_port, cfg.failures, cfg.cooldown_minutes]
     old = state.get('policy')
     if old != policy:
         if not old or old[1:] != policy[1:] or old[0] is not None:
             state.update(count=0, history=[])
-            for key in ('pending', 'observing', 'retry'):
+            for key in ('pending', 'observing', 'retry', 'retry_after_success'):
                 state.pop(key, None)
         state['policy'] = policy
         state.pop('last_check_ok', None)
+    # Counts from older versions did not require a live DISCO response.
+    if 'attempts' not in state:
+        state['count'] = 0
     now = int(time.time())
-    if 'unknown' not in results.values():
+    if not errors and 'unknown' not in results.values() and all(d.get('disco') != 'unknown' for d in details.values()):
         state['last_check_ok'] = now
     current = incident.sample(now, peers, results, sockets)
     for row, info in zip(current['peers'], details.values()):
         row.update(info)
     current['errors'] = errors.copy()
+    current['other_ssh'] = unmonitored
     history = state.setdefault('history', [])
     incident.telemetry(run, current, history[-1] if history else {})
     folder = STATE.parent / 'incidents'
     following = bool(state.get('pending'))
-    if following or state.get('observing') or stuck or set(results.values()) & {'timeout', 'unknown'}:
+    if errors or following or state.get('observing') or stuck or set(results.values()) & {'timeout', 'unknown'}:
         incident.connectivity(run, current, cfg)
     incident.follow_up(folder, state, current)
     state['history'] = (history + [current])[-15:]
-    restart = evaluate(state, results, stuck, now, cfg.failures, cfg.cooldown_minutes)
+    # Preserve raw TSMP in reports. Only a fresh DISCO pong qualifies a timeout.
+    decisions = dict.fromkeys(cfg.peers, 'unknown') if errors else dict(results)
+    for addr, result in results.items():
+        if result == 'timeout' and (unmonitored or details[addr].get('disco') != 'ok'):
+            decisions[addr] = 'unknown'
+    restart = evaluate(state, decisions, stuck, now, cfg.failures, cfg.cooldown_minutes)
     if restart or not following:
         observation = incident.observe(folder, state, current, now, restart, cfg, run, peers)
+    if restart:
+        # Diagnostics may take several seconds. Start the limits at dispatch.
+        state['last'] = state['attempts'][-1] = int(time.time())
     persist(state)
     reason = state['reason'].split('-')[0] or '-'
-    print('reason=', reason, 'count=', state['count'], 'locked=', state.get('locked', False), flush=True)
+    print('reason=', reason, 'count=', state['count'], 'locked=', state.get('locked', False),
+          'attempts_1h=', len(state['attempts']), flush=True)
     if restart:
         attempt(state, *observation)
 

@@ -251,7 +251,8 @@ def observe(folder, state, current, now, restart, cfg, run, peers):
     rows = current['peers']
     affected = {p['peer'] for p in rows if p['tsmp'] in ('timeout', 'unknown') or p['ssh_stalls']}
     name = state.get('observing')
-    if not (name or affected or restart):
+    check_failed = 'status' in current['errors'] or 'ss' in current['errors']
+    if not (name or affected or restart or check_failed):
         return None
     report = None
     if name and re.fullmatch(r'\d+\.json', name):
@@ -269,7 +270,7 @@ def observe(folder, state, current, now, restart, cfg, run, peers):
     else:
         report['after'] = (report['after'] + [current])[-15:]
     # A failed snapshot cannot identify which devices were actually down.
-    if 'status' not in current['errors'] and 'ss' not in current['errors']:
+    if not check_failed:
         report['affected'] = sorted(affected.union(report['affected']))
     report['locked'] = state.get('locked', False)
     if restart or 'journal' not in report:
@@ -278,9 +279,12 @@ def observe(folder, state, current, now, restart, cfg, run, peers):
     if restart:
         report.update(triggered_at=current['at'], reason=state['reason'].split('-')[0],
                       before=state['history'], after=[], restart='planned', retry=state['retried'])
+        if state.get('renewed_stall'):
+            report['retry_reason'] = 'renewed_ssh_stall'
+            report['threshold'] = max(3, cfg.failures)
         state.pop('observing', None)
         state['pending'] = name
-    elif not affected and set(report['affected']) <= {p['peer'] for p in rows if p['tsmp'] == 'ok'}:
+    elif not check_failed and not affected and set(report['affected']) <= {p['peer'] for p in rows if p['tsmp'] == 'ok'}:
         report['recovered_at'] = current['at']
     path = folder / name
     if save(path, report) and not restart:

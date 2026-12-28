@@ -157,16 +157,31 @@ def status():
         print('최근 검사 기록', age, '초 전', '(갱신 지연)' if age > 150 else '')
         if state.get('last_check_ok'):
             print('최근 검사 완료(판정 가능)', datetime.fromtimestamp(state['last_check_ok'], timezone.utc).isoformat())
+        now = int(time.time())
+        renewed = state.get('retry_after_success')
+        attempts = [t for t in state.get('attempts', []) if now - t < 3600]
+        print('최근 60분 재시작 요청', len(attempts), '/ 2')
+        remaining = 0
         if len(policy) >= 5:
-            print(f"감시 대상 {len(policy)-4}대, 연속 실패 {state['count']} / {policy[-2]}")
+            threshold = max(3, policy[-2]) if renewed else policy[-2]
+            print(f"감시 대상 {len(policy)-4}대, 연속 실패 {state['count']} / {threshold}")
+            if state.get('last'):
+                remaining = state['last'] + policy[-1]*60 - now
+                if renewed:
+                    remaining = max(remaining, renewed + max(30, policy[-1])*60 - now)
         if state.get('last'):
             print('마지막 재시작 요청', datetime.fromtimestamp(state['last'], timezone.utc).isoformat())
-            if len(policy) >= 5:
-                print('남은 대기 시간', max(0, state['last'] + policy[-1]*60 - int(time.time())), '초')
+            if len(attempts) >= 2:
+                remaining = max(remaining, attempts[-2] + 3600 - now)
+            print('남은 대기 시간', max(0, int(remaining)), '초')
+        retry = 'SSH 재정체 확인 필요' if renewed else '명령 실패 후 재시도 대기'
         print('재시작 잠금', '켜짐' if state.get('locked') else '꺼짐',
-              '(추가 시도 가능)' if state.get('retry') else '')
+              retry if state.get('retry') else '')
         for row in sample.get('peers', []):
-            print('peer', row['peer'], 'TSMP', row['tsmp'], 'SSH 정체', '있음' if row.get('ssh_stalls') else '없음')
+            print('peer', row['peer'], 'TSMP', row['tsmp'], 'DISCO', row.get('disco', '-'),
+                  'SSH 정체', '있음' if row.get('ssh_stalls') else '없음')
+        if sample.get('other_ssh'):
+            print('감시 대상 외 SSH 세션이 있어 자동 재시작을 보류했습니다.')
         if sample.get('errors'):
             print('검사 오류', ', '.join(sample['errors']))
     except FileNotFoundError:

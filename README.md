@@ -166,7 +166,7 @@ Bash 3.2 이상과 Python 3.8 이상이 필요합니다. `remove`와 `restore`�
 
 ### tailscale-recovery
 
-Linux에서 systemd 타이머로 Tailscale 연결을 확인합니다. SSH 재전송이 지속되고 기본 설정에서 TSMP 응답도 3회 연속 없으면 실행 중인 `tailscaled`를 재시작합니다. 재시작 중에는 이 장비의 Tailscale 연결이 일시적으로 끊길 수 있습니다.
+Linux에서 systemd 타이머로 Tailscale 연결을 확인합니다. 상대가 DISCO ping에 응답하지만 TSMP가 계속 실패하면 SSH 정체 또는 여러 장비의 동시 장애를 확인한 뒤 실행 중인 `tailscaled`를 재시작합니다. 재시작 중에는 이 장비의 Tailscale 연결이 일시적으로 끊길 수 있습니다.
 
 `linux/tailscale-recovery`에서 `./run.sh init`으로 로컬 설정을 만든 뒤 `settings.ini`의 `peers`에 상대 장비의 Tailscale IPv4 주소를 입력하세요. `./run.sh check`로 먼저 확인하고 자동 복구는 직접 켜세요. [설정 및 중지 방법](linux/tailscale-recovery/README.md)
 
