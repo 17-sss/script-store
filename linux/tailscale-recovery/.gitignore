@@ -1,0 +1,7 @@
+primary.local
+*.ini
+*.ini.*
+!settings.ini.example
+.env
+.env.*
+__pycache__/

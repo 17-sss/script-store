@@ -11,6 +11,7 @@
 | Linux | **agent-heartbeat** | Claude, Codex 같은 터미널 에이전트에 cron으로 주기적인 메시지를 보낼 때 | [상세 문서](linux/agent-heartbeat/README.md) |
 | Linux | **csm** | 로컬 Codex 세션을 TUI에서 찾고 보관·복구·격리할 때 | [상세 문서](linux/csm/README.md) |
 | Linux | **cxt** | 현재 프로젝트 전용 tmux 세션에서 Codex를 빠르게 실행할 때 | [상세 문서](linux/cxt/README.md) |
+| Linux | **tailscale-recovery** | SSH 연결이 멈추고 Tailscale 응답도 없을 때 자동 복구하려면 | [상세 문서](linux/tailscale-recovery/README.md) |
 | Linux / macOS | **OMX Guard** | Oh My Codex 설정을 백업하고 안전하게 제거·복구할 때 | [상세 문서](linux/omx-guard/README.md) |
 | Windows | **devtunnel** | 원격 개발 서버의 포트를 SSH 터널로 Windows localhost에 연결할 때 | [상세 문서](windows/devtunnel/README.md) |
 | Windows + WSL | **wsl-portproxy** | WSL 개발 서버를 Windows 또는 LAN에 노출하거나 기존 규칙을 정리할 때 | [상세 문서](windows/wsl-portproxy/README.md) |
@@ -23,7 +24,8 @@ script-store/
 │   ├── agent-heartbeat/       # 에이전트 주기 메시지 전송
 │   ├── csm/                   # Codex 로컬 세션 관리 TUI
 │   ├── cxt/                    # Codex tmux 실행 명령
-│   └── omx-guard/             # OMX 백업·제거·복구
+│   ├── omx-guard/             # OMX 백업·제거·복구
+│   └── tailscale-recovery/    # Tailscale 연결 감시 및 복구
 ├── windows/
 │   ├── devtunnel/             # SSH 로컬 포트 포워딩 도우미
 │   └── wsl-portproxy/         # Windows ↔ WSL portproxy 관리
@@ -161,6 +163,12 @@ omx uninstall
 | `PRD.md` | 도구의 요구 사항, 범위, 안전 원칙을 기록한 제품 요구 문서 |
 
 Bash 3.2 이상과 Python 3.8 이상이 필요합니다. `remove`와 `restore`는 실제 설정을 변경할 수 있으므로 먼저 [OMX Guard README](linux/omx-guard/README.md)의 백업 범위와 안전 설계를 확인하세요.
+
+### tailscale-recovery
+
+Linux에서 systemd 타이머로 Tailscale 연결을 확인합니다. SSH 재전송이 지속되고 기본 설정에서 TSMP 응답도 3회 연속 없으면 실행 중인 `tailscaled`를 재시작합니다. 재시작 중에는 이 장비의 Tailscale 연결이 일시적으로 끊길 수 있습니다.
+
+`linux/tailscale-recovery`에서 `./run.sh init`으로 로컬 설정을 만든 뒤 `settings.ini`의 `peers`에 상대 장비의 Tailscale IPv4 주소를 입력하세요. `./run.sh check`로 먼저 확인하고 자동 복구는 직접 켜세요. [설정 및 중지 방법](linux/tailscale-recovery/README.md)
 
 ## Windows 스크립트
 

@@ -1,0 +1,16 @@
+[Unit]
+Description=Check Tailscale connectivity and recover stalled sessions
+After=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+StateDirectory=tailscale-recovery
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/tailscale-recovery
+ExecStart=/usr/bin/python3 -I /usr/local/lib/tailscale-recovery/check.py
+TimeoutStartSec=70
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+UMask=0077

@@ -1,0 +1,7 @@
+[monitor]
+# 이 장비에서 직접 감시할 상대의 Tailscale IPv4 주소 1~4개를 쉼표로 구분하세요.
+peers =
+ssh_port = 22
+# 1분 간격으로 연속 실패를 확인합니다.
+failures = 3
+cooldown_minutes = 30

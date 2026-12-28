@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Tailscale connectivity every minute
+
+[Timer]
+OnActiveSec=60s
+OnUnitActiveSec=60s
+AccuracySec=2s
+Unit=tailscale-recovery.service
+
+[Install]
+WantedBy=timers.target
