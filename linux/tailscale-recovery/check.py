@@ -8,6 +8,11 @@ import subprocess
 import sys
 import time
 
+# -I excludes the script directory. The installed helper lives beside this file.
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import incident
+
 STATE = Path('state.json')
 CONFIG = Path('/usr/local/lib/tailscale-recovery/settings.ini')
 
@@ -63,7 +68,7 @@ def snapshot(ips):
     return local, {a: peers[a] for a in ips}
 
 
-def stalled(output, local, ips, port=22):
+def stalled(output, local, ips, port=22, evidence=None):
     # ss -i prints TCP details on the line after each socket.
     remote = None
     found = set()
@@ -71,12 +76,23 @@ def stalled(output, local, ips, port=22):
         cols = line.split()
         if len(cols) >= 5 and cols[0] == 'ESTAB':
             addr = cols[4].rsplit(':', 1)[0]
+            send_q = cols[2]
             remote = addr if (cols[3] == f'{local}:{port}' and addr in ips and int(cols[2]) > 0) else None
         elif remote:
             fields = dict(x.split(':', 1) for x in cols if ':' in x)
             if (int(fields.get('lastack', '0')) >= 90000
                     and int(fields.get('retrans', '0').split('/')[0]) > 0):
                 found.add(remote)
+                if evidence is not None:
+                    row = {'send_q_bytes': int(send_q), 'last_ack_ms': int(fields['lastack']),
+                           'retransmitting': int(fields['retrans'].split('/')[0])}
+                    total = fields['retrans'].partition('/')[2]
+                    if total.isdigit():
+                        row['retrans_total'] = int(total)
+                    for key in ('bytes_acked', 'bytes_retrans', 'bytes_received', 'rto'):
+                        if fields.get(key, '').isdigit():
+                            row[key] = int(fields[key])
+                    evidence.setdefault(remote, []).append(row)
             remote = None
     return found
 
@@ -117,7 +133,8 @@ def main(mode, cfg):
         return
     tcp = run('ss', '-Htin', f'sport = :{cfg.ssh_port}')
     tcp.check_returncode()
-    stuck = stalled(tcp.stdout, local, ips, cfg.ssh_port)
+    sockets = {}
+    stuck = stalled(tcp.stdout, local, ips, cfg.ssh_port, sockets)
     results = {a: probe(a) if peers[a].get('Online') is True else 'offline' for a in ips}
     for a, p in peers.items():
         print('peer', ips.index(a) + 1, results[a], 'ssh_stalled=', a in stuck, 'direct=', bool(p.get('CurAddr')),
@@ -128,16 +145,46 @@ def main(mode, cfg):
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
     policy = [local, *ips, cfg.ssh_port, cfg.failures, cfg.cooldown_minutes]
     if state.get('policy') != policy:
-        state.update(policy=policy, count=0)
-    restart = evaluate(state, results, stuck, int(time.time()), cfg.failures, cfg.cooldown_minutes)
+        state.update(policy=policy, count=0, history=[])
+        state.pop('pending', None)
+    now = int(time.time())
+    current = incident.sample(now, peers, results, sockets)
+    folder = STATE.parent / 'incidents'
+    incident.follow_up(folder, state, current)
+    state['history'] = (state.get('history', []) + [current])[-15:]
+    restart = evaluate(state, results, stuck, now, cfg.failures, cfg.cooldown_minutes)
+    reason = state['reason'].split('-')[0] or '-'
+    if restart:
+        path = folder / f'{now}.json'
+        report = {'schema': 1, 'triggered_at': current['at'], 'reason': reason,
+                  'threshold': cfg.failures, 'before': state['history'], 'after': [],
+                  'restart': 'planned'}
+        report.update(incident.collect(run, peers))
+        # The final write can still succeed if the pre-restart write fails.
+        state['pending'] = path.name
+        if incident.save(path, report):
+            print('incident', path.name, flush=True)
     tmp = STATE.with_suffix('.tmp')
     tmp.write_text(json.dumps(state))
     tmp.replace(STATE)
-    print('reason=', state['reason'].split('-')[0] or '-', 'count=', state['count'],
-          'locked=', state.get('locked', False), flush=True)
+    print('reason=', reason, 'count=', state['count'], 'locked=', state.get('locked', False), flush=True)
     if restart:
         print('연속 장애 확인. 실행 중인 tailscaled만 재시작 시도', flush=True)
-        run('systemctl', 'try-restart', 'tailscaled.service', timeout=22).check_returncode()
+        try:
+            result = run('systemctl', 'try-restart', 'tailscaled.service', timeout=22)
+            report.update(restart='command_ok' if result.returncode == 0 else 'command_failed',
+                          returncode=result.returncode)
+            result.check_returncode()
+        except subprocess.TimeoutExpired:
+            report['restart'] = 'command_timeout'
+            raise
+        except OSError:
+            report['restart'] = 'command_error'
+            raise
+        finally:
+            report['command_finished_at'] = incident.utc(time.time())
+            incident.save(path, report)
+            print('restart:', report['restart'], flush=True)
 
 
 if __name__ == '__main__':
