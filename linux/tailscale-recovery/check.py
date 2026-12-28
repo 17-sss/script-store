@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import ipaddress
 import json
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -28,6 +30,9 @@ class Settings:
     ssh_port: int = 22
     failures: int = 3
     cooldown_minutes: int = 30
+    check_gateway: bool = False
+    headscale_host: str = ''
+    max_reports: int = 0
 
 
 def load_config(path):
@@ -37,7 +42,7 @@ def load_config(path):
     if ini.sections() != ['monitor'] or ini.defaults():
         raise SystemExit('[monitor] 섹션 하나만 사용하세요.')
     section = ini['monitor']
-    if set(section) - {'peers', 'ssh_port', 'failures', 'cooldown_minutes'}:
+    if set(section) - {'peers', 'ssh_port', 'failures', 'cooldown_minutes', 'check_gateway', 'headscale_host', 'max_reports'}:
         raise SystemExit('지원하지 않는 설정이 있습니다. settings.ini.example을 확인하세요.')
     ips = tuple(a.strip() for a in section.get('peers', '').split(','))
     if not 1 <= len(ips) <= 4 or len(set(ips)) != len(ips) or not all(ips):
@@ -47,11 +52,18 @@ def load_config(path):
             if str(ipaddress.IPv4Address(ip)) != ip:
                 raise ValueError
         cfg = Settings(ips, section.getint('ssh_port', 22), section.getint('failures', 3),
-                       section.getint('cooldown_minutes', 30))
+                       section.getint('cooldown_minutes', 30), section.getboolean('check_gateway', False),
+                       section.get('headscale_host', ''), section.getint('max_reports', 0))
     except ValueError:
-        raise SystemExit('peers의 IPv4 형식과 숫자 설정을 확인하세요.')
+        raise SystemExit('peers의 IPv4 형식과 숫자 및 불리언 설정을 확인하세요.')
     if not (1 <= cfg.ssh_port <= 65535 and cfg.failures >= 2 and cfg.cooldown_minutes >= 1):
         raise SystemExit('ssh_port는 1~65535, failures는 2 이상, cooldown_minutes는 1 이상입니다.')
+    if cfg.max_reports < 0:
+        raise SystemExit('max_reports는 0 이상입니다.')
+    if cfg.headscale_host and (len(cfg.headscale_host) > 253 or not all(
+            re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', label)
+            for label in cfg.headscale_host.split('.'))):
+        raise SystemExit('headscale_host에는 HTTPS 호스트명만 입력하세요.')
     return cfg
 
 
@@ -62,10 +74,23 @@ def snapshot(ips):
     local = next((a for a in data['Self']['TailscaleIPs'] if ':' not in a), None)
     if not local or local in ips or data['BackendState'] != 'Running':
         raise SystemExit('로컬 IPv4 또는 대상 설정 오류이거나 Tailscale 실행 상태가 아닙니다. 복구 생략')
+    if not isinstance(data.get('Peer'), dict):
+        raise SystemExit('Tailscale 대상 목록을 확인할 수 없습니다. 복구 생략')
     peers = {a: p for p in data['Peer'].values() for a in p['TailscaleIPs']}
     if any(a not in peers for a in ips):
         raise SystemExit('대상 IP를 현재 Tailscale 목록에서 찾지 못했습니다. 복구 생략')
     return local, {a: peers[a] for a in ips}
+
+
+def endpoint(address):
+    host, _, port = address.rpartition(':')
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1]
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None, port
+    return str(getattr(ip, 'ipv4_mapped', None) or ip), port
 
 
 def stalled(output, local, ips, port=22, evidence=None):
@@ -75,9 +100,9 @@ def stalled(output, local, ips, port=22, evidence=None):
     for line in output.splitlines():
         cols = line.split()
         if len(cols) >= 5 and cols[0] == 'ESTAB':
-            addr = cols[4].rsplit(':', 1)[0]
+            addr, _ = endpoint(cols[4])
             send_q = cols[2]
-            remote = addr if (cols[3] == f'{local}:{port}' and addr in ips and int(cols[2]) > 0) else None
+            remote = addr if (endpoint(cols[3]) == (local, str(port)) and addr in ips and int(cols[2]) > 0) else None
         elif remote:
             fields = dict(x.split(':', 1) for x in cols if ':' in x)
             if (int(fields.get('lastack', '0')) >= 90000
@@ -97,12 +122,23 @@ def stalled(output, local, ips, port=22, evidence=None):
     return found
 
 
-def probe(addr):
-    r = run('tailscale', 'ping', '--tsmp', '--c=1', '--timeout=3s', addr, timeout=6)
-    if r.returncode == 0 and 'pong' in r.stdout.lower():
+def probe(addr, details=None):
+    info = details if details is not None else {}
+    try:
+        r = run('tailscale', 'ping', '--tsmp', '--c=1', '--timeout=3s', addr, timeout=6)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        info['error'] = type(exc).__name__
+        return 'unknown'
+    output = r.stdout.strip()
+    if r.returncode == 0 and output.startswith('pong from '):
+        latency = re.search(r' in (\d+(?:\.\d+)?)(ms|s)$', output)
+        if latency:
+            info['latency_ms'] = round(float(latency[1]) * (1000 if latency[2] == 's' else 1), 3)
         return 'ok'
-    if any(t in (r.stdout + r.stderr).lower() for t in ('timed out', 'no reply')):
+    if (r.returncode == 1 and output == f'ping "{addr}" timed out'
+            and r.stderr.strip() in ('', 'no reply')):
         return 'timeout'
+    info['error'] = 'unexpected_output' if not r.returncode else 'cli_error'
     return 'unknown'
 
 
@@ -110,6 +146,7 @@ def evaluate(state, results, stuck, now, failures=3, cooldown_minutes=30):
     # Never count missed timer intervals, offline clients or CLI errors as outages.
     if 'ok' in results.values():
         state['locked'] = False
+        state.pop('retry', None)
     failed = {a for a, result in results.items() if result == 'timeout'}
     reason = ''
     if len(failed) == len(results) >= 2:
@@ -119,72 +156,126 @@ def evaluate(state, results, stuck, now, failures=3, cooldown_minutes=30):
     consecutive = (state.get('reason') == reason and 40 <= now - state.get('at', 0) <= 100)
     count = (state.get('count', 0) + 1 if consecutive else 1) if reason else 0
     state.update(reason=reason, at=now, count=count)
-    if count < failures or state.get('locked') or now - state.get('last', 0) < cooldown_minutes * 60:
+    if count < failures or ('last' in state and now - state['last'] < cooldown_minutes * 60):
         return False
+    if state.get('locked') and state.get('retry') != reason:
+        return False
+    state['retried'] = bool(state.get('locked'))
+    state.pop('retry', None)
     state.update(locked=True, last=now, count=0)
     return True
 
 
+def persist(state):
+    tmp = STATE.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state))
+    tmp.replace(STATE)
+
+
+def attempt(state, path, report):
+    print('연속 장애 확인. 실행 중인 tailscaled만 재시작 시도', flush=True)
+    try:
+        result = run('systemctl', 'try-restart', 'tailscaled.service', timeout=22)
+        report.update(restart='command_ok' if result.returncode == 0 else 'command_failed',
+                      returncode=result.returncode)
+        result.check_returncode()
+    except subprocess.TimeoutExpired:
+        report['restart'] = 'command_timeout'
+        raise
+    except OSError:
+        report['restart'] = 'command_error'
+        raise
+    finally:
+        report['command_finished_at'] = incident.utc(time.time())
+        incident.save(path, report)
+        print('restart:', report['restart'], flush=True)
+        # A timeout or killed systemctl can leave a restart job running.
+        if not state['retried'] and (report['restart'] == 'command_error'
+                                     or report.get('returncode', 0) > 0):
+            state['retry'] = state['reason']
+            persist(state)
+
+
 def main(mode, cfg):
     ips = cfg.peers
-    local, peers = snapshot(ips)
     if mode == 'validate':
+        for tool in (['ip', 'ping'] if cfg.check_gateway else []) + (['curl'] if cfg.headscale_host else []):
+            if not shutil.which(tool):
+                raise SystemExit('선택 검사에 필요한 명령이 없습니다 — ' + tool)
+        snapshot(ips)
         print('감시 대상', len(ips), '대')
         return
-    tcp = run('ss', '-Htin', f'sport = :{cfg.ssh_port}')
-    tcp.check_returncode()
-    sockets = {}
-    stuck = stalled(tcp.stdout, local, ips, cfg.ssh_port, sockets)
-    results = {a: probe(a) if peers[a].get('Online') is True else 'offline' for a in ips}
-    for a, p in peers.items():
-        print('peer', ips.index(a) + 1, results[a], 'ssh_stalled=', a in stuck, 'direct=', bool(p.get('CurAddr')),
+    state = json.loads(STATE.read_text()) if mode == 'timer' and STATE.exists() else {}
+    errors, sockets = {}, {}
+    stage = 'status'
+    try:
+        local, peers = snapshot(ips)
+        stage = 'ss'
+        tcp = run('ss', '-Htin', f'sport = :{cfg.ssh_port}')
+        tcp.check_returncode()
+        stuck = stalled(tcp.stdout, local, ips, cfg.ssh_port, sockets)
+    except (SystemExit, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        if mode != 'timer':
+            raise
+        errors[stage] = 'invalid_status' if isinstance(exc, SystemExit) else type(exc).__name__
+        if stage == 'status':
+            local = (state.get('policy') or [None])[0]
+            peers = {a: {} for a in ips}
+        stuck, sockets = set(), {}
+    details = {a: {} for a in ips}
+    results = {}
+    for index, (a, p) in enumerate(peers.items(), 1):
+        if errors or type(p.get('Online')) is not bool:
+            results[a] = 'unknown'
+            if not errors:
+                details[a]['error'] = 'missing_online'
+        else:
+            results[a] = probe(a, details[a]) if p['Online'] else 'offline'
+        print('peer', index, results[a], 'ssh_stalled=', a in stuck, 'direct=', bool(p.get('CurAddr')),
               'relay=', p.get('Relay'), 'rx=', p.get('RxBytes'), 'tx=', p.get('TxBytes'),
               'handshake=', p.get('LastHandshake'))
     if mode == 'check':
         return
-    state = json.loads(STATE.read_text()) if STATE.exists() else {}
-    policy = [local, *ips, cfg.ssh_port, cfg.failures, cfg.cooldown_minutes]
-    if state.get('policy') != policy:
-        state.update(policy=policy, count=0, history=[])
-        state.pop('pending', None)
+    record(state, cfg, local, peers, results, details, sockets, stuck, errors)
+    if cfg.max_reports:
+        incident.trim(STATE.parent / 'incidents', state, cfg.max_reports)
+    if errors:
+        raise SystemExit('검사 실패: ' + stage + ' ' + errors[stage])
+
+
+def record(state, cfg, local, peers, results, details, sockets, stuck, errors):
+    policy = [local, *cfg.peers, cfg.ssh_port, cfg.failures, cfg.cooldown_minutes]
+    old = state.get('policy')
+    if old != policy:
+        if not old or old[1:] != policy[1:] or old[0] is not None:
+            state.update(count=0, history=[])
+            for key in ('pending', 'observing', 'retry'):
+                state.pop(key, None)
+        state['policy'] = policy
+        state.pop('last_check_ok', None)
     now = int(time.time())
+    if 'unknown' not in results.values():
+        state['last_check_ok'] = now
     current = incident.sample(now, peers, results, sockets)
+    for row, info in zip(current['peers'], details.values()):
+        row.update(info)
+    current['errors'] = errors.copy()
+    history = state.setdefault('history', [])
+    incident.telemetry(run, current, history[-1] if history else {})
     folder = STATE.parent / 'incidents'
+    following = bool(state.get('pending'))
+    if following or state.get('observing') or stuck or set(results.values()) & {'timeout', 'unknown'}:
+        incident.connectivity(run, current, cfg)
     incident.follow_up(folder, state, current)
-    state['history'] = (state.get('history', []) + [current])[-15:]
+    state['history'] = (history + [current])[-15:]
     restart = evaluate(state, results, stuck, now, cfg.failures, cfg.cooldown_minutes)
+    if restart or not following:
+        observation = incident.observe(folder, state, current, now, restart, cfg, run, peers)
+    persist(state)
     reason = state['reason'].split('-')[0] or '-'
-    if restart:
-        path = folder / f'{now}.json'
-        report = {'schema': 1, 'triggered_at': current['at'], 'reason': reason,
-                  'threshold': cfg.failures, 'before': state['history'], 'after': [],
-                  'restart': 'planned'}
-        report.update(incident.collect(run, peers))
-        # The final write can still succeed if the pre-restart write fails.
-        state['pending'] = path.name
-        if incident.save(path, report):
-            print('incident', path.name, flush=True)
-    tmp = STATE.with_suffix('.tmp')
-    tmp.write_text(json.dumps(state))
-    tmp.replace(STATE)
     print('reason=', reason, 'count=', state['count'], 'locked=', state.get('locked', False), flush=True)
     if restart:
-        print('연속 장애 확인. 실행 중인 tailscaled만 재시작 시도', flush=True)
-        try:
-            result = run('systemctl', 'try-restart', 'tailscaled.service', timeout=22)
-            report.update(restart='command_ok' if result.returncode == 0 else 'command_failed',
-                          returncode=result.returncode)
-            result.check_returncode()
-        except subprocess.TimeoutExpired:
-            report['restart'] = 'command_timeout'
-            raise
-        except OSError:
-            report['restart'] = 'command_error'
-            raise
-        finally:
-            report['command_finished_at'] = incident.utc(time.time())
-            incident.save(path, report)
-            print('restart:', report['restart'], flush=True)
+        attempt(state, *observation)
 
 
 if __name__ == '__main__':

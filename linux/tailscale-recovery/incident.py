@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 EVENTS = {
     'does not know about peer': 'derp_peer_missing',
@@ -39,7 +40,10 @@ def sample(now, peers, results, sockets):
         handshake = peer.get('LastHandshake')
         if isinstance(handshake, str) and not handshake.startswith('0001-'):
             try:
-                row['last_handshake'] = datetime.fromisoformat(handshake.replace('Z', '+00:00')).isoformat()
+                # Python 3.8–3.10 accepts three or six fractional digits.
+                stamp = re.sub(r'\.(\d{1,9})(?=Z|[+-]|$)',
+                               lambda m: '.' + m[1][:6].ljust(6, '0'), handshake)
+                row['last_handshake'] = datetime.fromisoformat(stamp.replace('Z', '+00:00')).isoformat()
             except ValueError:
                 pass
         rows.append(row)
@@ -104,21 +108,83 @@ def network():
     return fields
 
 
+def diagnostic(run, errors, key, *args, timeout=2):
+    try:
+        result = run(*args, timeout=timeout)
+        result.check_returncode()
+        return result.stdout or ''
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        errors[key] = type(exc).__name__
+        if isinstance(exc, subprocess.CalledProcessError):
+            errors[key] += '_' + str(exc.returncode)
+        return None
+
+
+def telemetry(run, current, previous):
+    errors = current.setdefault('errors', {})
+    raw = diagnostic(run, errors, 'metrics', 'tailscale', 'metrics', 'print')
+    packets = counters(raw or '')
+    current['node_packets'] = packets
+    if raw is not None and not packets:
+        errors['metrics'] = 'unrecognized'
+    try:
+        current['uptime_s'] = int(float(Path('/proc/uptime').read_text().split()[0]))
+        lines = Path('/proc/stat').read_text().splitlines()
+        boot = next(line.split()[1] for line in lines if line.startswith('btime '))
+        current['boot_at'] = utc(int(boot))
+    except (OSError, ValueError, IndexError, StopIteration, OverflowError):
+        errors['uptime'] = 'unavailable'
+    raw = diagnostic(run, errors, 'daemon', 'systemctl', 'show', 'tailscaled.service',
+                     '-p', 'MainPID', '-p', 'ExecMainStartTimestampMonotonic')
+    fields = dict(line.split('=', 1) for line in (raw or '').splitlines() if '=' in line)
+    pid = fields.get('MainPID', '')
+    started = fields.get('ExecMainStartTimestampMonotonic', '')
+    if not (pid.isdigit() and started.isdigit() and int(pid) and int(started)):
+        errors.setdefault('daemon', 'unavailable')
+        return
+    current['daemon_pid'] = int(pid)
+    current['daemon_started_us'] = int(started)
+    current['daemon_uptime_s'] = max(0, int(time.monotonic() - int(started) / 1e6))
+    if current.get('boot_at') and all(current[k] == previous.get(k)
+                                      for k in ('boot_at', 'daemon_pid', 'daemon_started_us')):
+        old = previous.get('node_packets', {})
+        current['packet_delta'] = {k: v - old[k] for k, v in packets.items()
+                                   if k in old and v >= old[k]}
+
+
+def connectivity(run, current, cfg):
+    errors = current['errors']
+    if cfg.check_gateway:
+        route = diagnostic(run, errors, 'route', 'ip', '-4', 'route', 'show', 'default')
+        match = re.search(r'^default via ([0-9.]+) ', route or '', re.M)
+        if match:
+            current['gateway_ping'] = diagnostic(run, errors, 'gateway', 'ping', '-n', '-c', '1',
+                                                 '-W', '1', match[1]) is not None
+        else:
+            errors.setdefault('route', 'no_gateway')
+    if cfg.headscale_host:
+        raw = diagnostic(run, errors, 'headscale', 'curl', '-q', '-s', '-I', '-o', '/dev/null',
+                         '-w', '%{http_code}', '--max-time', '2',
+                         'https://' + cfg.headscale_host + '/', timeout=3)
+        if raw and re.fullmatch('[1-5][0-9]{2}', raw):
+            current['headscale_http'] = int(raw)
+        else:
+            errors.setdefault('headscale', 'no_response')
+
+
 def collect(run, peers):
-    fields = {}
-    fields['network'] = network()
+    fields = {'network': network(), 'errors': {}}
     commands = {
         'journal': (('journalctl', '-q', '-b', '-u', 'tailscaled.service', '--since=-15min',
                      '--utc', '-n', '1000', '-o', 'short-iso', '--no-pager'), lambda raw: journal(raw, peers)),
-        'node_packets': (('tailscale', 'metrics', 'print'), counters),
         'version': (('tailscale', 'version'), lambda raw: re.match(r'\d+\.\d+\.\d+', raw)[0]),
     }
     for key, (args, parse) in commands.items():
+        raw = diagnostic(run, fields['errors'], key, *args)
         try:
-            result = run(*args, timeout=2)
-            result.check_returncode()
-            fields[key] = parse(result.stdout or '')
-        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            fields[key] = parse(raw) if raw is not None else None
+        except (ValueError, TypeError, IndexError):
+            fields['errors'][key] = 'unrecognized'
             fields[key] = None
     return fields
 
@@ -140,17 +206,114 @@ def save(path, report):
         return False
 
 
+RESULTS = ('not_requested', 'planned', 'command_ok', 'command_failed',
+           'command_error', 'command_timeout')
+
+
+def read_report(path):
+    doc = json.loads(path.read_text())
+    if (not isinstance(doc, dict) or doc.get('schema') not in (1, 2)
+            or doc.get('restart') not in RESULTS
+            or not isinstance(doc.get('before'), list) or not isinstance(doc.get('after'), list)):
+        raise ValueError('invalid report')
+    affected = doc.get('affected', [])
+    if not isinstance(affected, list) or not all(type(n) is int and 1 <= n <= 4 for n in affected):
+        raise ValueError('invalid peer numbers')
+    for sample in doc['before'] + doc['after']:
+        if (not isinstance(sample, dict) or not isinstance(sample.get('peers'), list)
+                or not all(isinstance(row, dict) for row in sample['peers'])):
+            raise ValueError('invalid sample')
+    return doc
+
+
 def follow_up(folder, state, current):
     pending = state.get('pending')
     if not pending or not re.fullmatch(r'\d+\.json', pending):
         return
     path = folder / pending
     try:
-        report = json.loads(path.read_text())
+        report = read_report(path)
+        if report['restart'] == 'not_requested':
+            raise ValueError('missing restart')
         report['after'].append(current)
-        if save(path, report) and (len(report['after']) >= 5 or
-                                   all(p['tsmp'] == 'ok' for p in current['peers'])):
+        responded = all(p['tsmp'] == 'ok' for p in current['peers'])
+        if responded:
+            report['tsmp_restored_at'] = current['at']
+        if save(path, report) and (len(report['after']) >= 5 or responded):
             state.pop('pending', None)
     except (OSError, KeyError, ValueError, TypeError) as exc:
         print('incident read failed:', type(exc).__name__, flush=True)
         state.pop('pending', None)
+
+
+def observe(folder, state, current, now, restart, cfg, run, peers):
+    """One bounded report per episode. Promote it in place if recovery is attempted."""
+    rows = current['peers']
+    affected = {p['peer'] for p in rows if p['tsmp'] in ('timeout', 'unknown') or p['ssh_stalls']}
+    name = state.get('observing')
+    if not (name or affected or restart):
+        return None
+    report = None
+    if name and re.fullmatch(r'\d+\.json', name):
+        try:
+            report = read_report(folder / name)
+            if report['restart'] != 'not_requested' or 'affected' not in report or 'recovered_at' in report:
+                report = None
+        except (OSError, ValueError) as exc:
+            print('observation read failed:', type(exc).__name__, flush=True)
+    if report is None:
+        name = f'{now}.json'
+        report = {'schema': 2, 'opened_at': current['at'], 'restart': 'not_requested',
+                  'first': current, 'before': state['history'], 'after': [], 'threshold': cfg.failures,
+                  'reason': 'observation', 'affected': []}
+    else:
+        report['after'] = (report['after'] + [current])[-15:]
+    # A failed snapshot cannot identify which devices were actually down.
+    if 'status' not in current['errors'] and 'ss' not in current['errors']:
+        report['affected'] = sorted(affected.union(report['affected']))
+    report['locked'] = state.get('locked', False)
+    if restart or 'journal' not in report:
+        report.update(collect(run, peers))
+        report['node_packets'] = current['node_packets']
+    if restart:
+        report.update(triggered_at=current['at'], reason=state['reason'].split('-')[0],
+                      before=state['history'], after=[], restart='planned', retry=state['retried'])
+        state.pop('observing', None)
+        state['pending'] = name
+    elif not affected and set(report['affected']) <= {p['peer'] for p in rows if p['tsmp'] == 'ok'}:
+        report['recovered_at'] = current['at']
+    path = folder / name
+    if save(path, report) and not restart:
+        if 'recovered_at' in report:
+            state.pop('observing', None)
+        else:
+            state['observing'] = name
+    return path, report
+
+
+def trim(folder, state, limit):
+    """Opt-in retention. Leave active, unrecognized and unreadable files alone."""
+    if limit <= 0 or not folder.is_dir():
+        return
+    protected = {state.get('pending'), state.get('observing')}
+    try:
+        paths = sorted((p for p in folder.iterdir() if re.fullmatch(r'[0-9]{1,18}\.json', p.name)
+                        and not p.is_symlink() and p.is_file()), key=lambda p: int(p.stem), reverse=True)
+        kept = 0
+        for path in paths:
+            if path.name in protected:
+                continue
+            try:
+                doc = read_report(path)
+                if doc['restart'] == 'planned':
+                    continue
+                finished = 'recovered_at' if doc['restart'] == 'not_requested' else 'triggered_at'
+                if not doc.get(finished):
+                    continue
+                kept += 1
+                if kept > limit:
+                    path.unlink()
+            except (ValueError, OSError) as exc:
+                print('report retention skipped:', type(exc).__name__)
+    except OSError as exc:
+        print('report retention failed:', type(exc).__name__)

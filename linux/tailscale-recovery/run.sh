@@ -3,8 +3,6 @@ set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 name=tailscale-recovery
-dest=/usr/local/lib/$name
-units=/etc/systemd/system
 config=settings.ini
 usage() {
   cat <<'HELP'
@@ -12,12 +10,15 @@ usage() {
 ./run.sh check          로컬 설정으로 한 번 진단, 재시작 없음
 sudo ./run.sh on        설정 적용 및 부팅 자동 실행
 sudo ./run.sh off       자동 복구 중지 및 부팅 자동 실행 해제
-./run.sh status         타이머 상태 확인 (기본)
+./run.sh status         타이머와 설치 상태 확인 (기본)
+sudo ./run.sh status    최근 검사와 복구 잠금 확인
 sudo ./run.sh logs      최근 기록 확인
-sudo ./run.sh report    최근 장애 보고서 출력 (JSON)
+sudo ./run.sh reports     장애 보고서 목록
+sudo ./run.sh report [ID] 최근 또는 지정한 장애 보고서 (JSON)
+sudo ./run.sh summary     누적 장애 및 복구 통계
 HELP
 }
-(( $# <= 1 )) || { usage >&2; exit 2; }
+(( $# <= 1 )) || [[ $# == 2 && $1 == report && $2 =~ ^[0-9]{1,18}$ ]] || { usage >&2; exit 2; }
 case ${1:-status} in
   init)
     umask 077
@@ -32,42 +33,9 @@ case ${1:-status} in
     fi ;;
 esac
 case ${1:-status} in
-  on|off)
-    if (( EUID != 0 )); then echo 'sudo로 실행하세요.' >&2; exit 1; fi
-    if [[ $1 == off ]]; then
-      if [[ -f $units/$name.timer ]]; then
-        systemctl disable --now "$name.timer"
-        systemctl stop "$name.service"
-      fi
-      echo '자동 복구 꺼짐. tailscaled는 그대로 유지됩니다.'
-      exit
-    fi
-    python3 -I ./check.py validate "$config"
-    if [[ -f $units/$name.timer ]]; then
-      systemctl stop "$name.timer" "$name.service"
-    fi
-    install -d -o root -g root -m 755 "$dest"
-    install -o root -g root -m 644 incident.py "$dest/incident.py"
-    install -o root -g root -m 644 check.py "$dest/check.py"
-    install -o root -g root -m 600 "$config" "$dest/$config"
-    for ext in service timer; do
-      install -o root -g root -m 644 "$name.$ext" "$units/$name.$ext"
-    done
-    systemctl daemon-reload
-    systemctl enable --now "$name.timer"
-    systemctl is-active "$name.timer"
-    ;;
-  check) exec python3 -I ./check.py check "$config" ;;
-  status)
-    systemctl show "$name.timer" -p LoadState -p ActiveState -p UnitFileState -p NextElapseUSecMonotonic
-    if [[ -f $dest/check.py && ! -f $dest/incident.py ]]; then echo "이전 설치본 사용 중. 보고서 기능 적용은 sudo ./run.sh on"; fi
-    if (( EUID == 0 )); then journalctl -q -u "$name.service" -n 12 --no-pager; else echo '기록은 sudo ./run.sh logs 로 확인하세요.'; fi ;;
-  report)
-    if (( EUID != 0 )); then echo 'sudo ./run.sh report로 실행하세요.' >&2; exit 1; fi
-    shopt -s nullglob
-    reports=(/var/lib/tailscale-recovery/incidents/[0-9]*.json)
-    if (( ${#reports[@]} == 0 )); then echo '저장된 장애 보고서가 없습니다.' >&2; exit 1; fi
-    exec cat -- "${reports[-1]}" ;;
+  on|off|status|report|reports|summary)
+    exec python3 -IB ./manage.py "${1:-status}" "${@:2}" ;;
+  check) exec python3 -IB ./check.py check "$config" ;;
   logs) exec journalctl -u "$name.service" -n 80 --no-pager ;;
   help|-h|--help) usage ;;
   *) usage; exit 2 ;;

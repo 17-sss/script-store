@@ -5,3 +5,9 @@ ssh_port = 22
 # 1분 간격으로 연속 실패를 확인합니다.
 failures = 3
 cooldown_minutes = 30
+# 아래 두 검사는 장애 관찰과 복구 후속 기록에만 사용합니다.
+check_gateway = no
+# 선택 사항입니다. HTTPS 호스트명만 입력하세요.
+headscale_host =
+# 0은 무제한입니다. 양수이면 오래된 종료 보고서를 자동 삭제합니다.
+max_reports = 0

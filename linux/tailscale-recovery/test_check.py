@@ -14,12 +14,184 @@ LOCAL, M, P, OTHER = (str(ipaddress.IPv4Address(i)) for i in range(1, 5))
 SOCKET = f'ESTAB 0 6460 {LOCAL}:22 {M}:51484\n    cubic lastack:4652035 retrans:1/23'
 
 
+def fake_telemetry(run, current, previous):
+    current["node_packets"] = {}
+
+
 class Recovery(unittest.TestCase):
     def test_socket(self):
         self.assertEqual(c.stalled(SOCKET, LOCAL, [M]), {M})
         for sample in (SOCKET.replace('1/23', '0/23'), SOCKET.replace('4652035', '1500'),
                        SOCKET.replace('6460', '0'), SOCKET.replace(M, P)):
             self.assertFalse(c.stalled(sample, LOCAL, [M]))
+
+    def test_mapped_socket(self):
+        mapped = SOCKET.replace(LOCAL, f'[::ffff:{LOCAL}]').replace(M, f'[::ffff:{M}]')
+        self.assertEqual(c.stalled(mapped, LOCAL, [M]), {M})
+        self.assertFalse(c.stalled(mapped.replace('::ffff:', '2001:db8::'), LOCAL, [M]))
+
+    def test_handshake_precision(self):
+        for fraction in ('1', '1234', '123456789'):
+            stamp = '2026-12-28T05:06:07.' + fraction + '+09:00'
+            row = c.incident.sample(1, {M: {'LastHandshake': stamp}}, {M: 'ok'}, {})['peers'][0]
+            self.assertEqual(row['last_handshake'], stamp[:20] + fraction[:6].ljust(6, '0') + '+09:00')
+
+    def test_probe_classification(self):
+        for code, out, err, expected in (
+                (1, f'ping "{M}" timed out\n', 'no reply\n', 'timeout'),
+                (1, f'ping "{P}" timed out', 'no reply', 'unknown'),
+                (1, '', 'no reply', 'unknown'),
+                (1, '', 'local daemon request timed out', 'unknown'),
+                (1, f'ping "{M}" timed out', 'unexpected', 'unknown'),
+                (0, 'not a pong', '', 'unknown'),
+                (0, 'pong from example (address) via TSMP in 1.23s', '', 'ok')):
+            with patch.object(c, 'run', return_value=CompletedProcess([], code, out, err)):
+                info = {}
+                self.assertEqual(c.probe(M, info), expected)
+                if expected == 'ok':
+                    self.assertEqual(info, {'latency_ms': 1230})
+        with patch.object(c, 'run', side_effect=TimeoutExpired('private', 6)):
+            info = {}
+            self.assertEqual(c.probe(M, info), 'unknown')
+            self.assertEqual(info, {'error': 'TimeoutExpired'})
+
+    def test_telemetry_and_counter_reset(self):
+        def read(value, pid, previous):
+            current = {}
+            metrics = 'tailscaled_inbound_packets_total{path="derp"} ' + str(value)
+            daemon = f'MainPID={pid}\nExecMainStartTimestampMonotonic=123'
+            outputs = [CompletedProcess([], 0, x) for x in (metrics, daemon)]
+            c.incident.telemetry(unittest.mock.Mock(side_effect=outputs), current, previous)
+            return current
+        old = read(8, 1, {})
+        self.assertEqual(read(13, 1, old)['packet_delta'], {'inbound_derp': 5})
+        self.assertEqual(read(1, 1, old)['packet_delta'], {})
+        self.assertNotIn('packet_delta', read(10, 2, old))
+        self.assertNotIn('packet_delta', read(10, 1, dict(old, boot_at='earlier')))
+
+    def test_example_defaults_and_old_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'test.ini'
+            template = Path(__file__).with_name('settings.ini.example').read_text()
+            path.write_text(template.replace('peers =', 'peers = ' + M))
+            self.assertEqual(c.load_config(path), c.Settings((M,)))
+            path.write_text(f'[monitor]\npeers={M}\ncheck_gateway=yes\nheadscale_host=control.example')
+            cfg = c.load_config(path)
+            self.assertTrue(cfg.check_gateway)
+            self.assertEqual(cfg.headscale_host, 'control.example')
+
+    def test_optional_connections(self):
+        cfg = c.Settings((M,), check_gateway=True, headscale_host='private.example')
+        outputs = [CompletedProcess([], 0, 'default via 192.0.2.1 dev test'),
+                   CompletedProcess([], 1, 'private'), CompletedProcess([], 0, '403')]
+        run = unittest.mock.Mock(side_effect=outputs)
+        current = {'errors': {}}
+        c.incident.connectivity(run, current, c.Settings((M,)))
+        run.assert_not_called()
+        c.incident.connectivity(run, current, cfg)
+        self.assertEqual(current, {'errors': {'gateway': 'CalledProcessError_1'},
+                                   'gateway_ping': False, 'headscale_http': 403})
+
+    @contextlib.contextmanager
+    def timer(self, cfg, rc=0):
+        calls = []
+        def fake(*args, **kwargs):
+            if args[0] == 'ss':
+                return CompletedProcess(args, 0, SOCKET)
+            if args[:2] == ('systemctl', 'try-restart'):
+                calls.append(args)
+                return CompletedProcess(args, rc)
+            raise AssertionError(args)
+
+        def tick(t, *responses):
+            with patch.object(c.time, 'time', return_value=t), patch.object(c, 'probe', side_effect=responses):
+                c.main('timer', cfg)
+
+        peers = {ip: {'Online': True} for ip in cfg.peers}
+        with tempfile.TemporaryDirectory() as d, patch.object(c, 'STATE', Path(d)/'state.json'), \
+                patch.object(c, 'run', fake), patch.object(c, 'snapshot', return_value=(LOCAL, peers)), \
+                patch.object(c.incident, 'telemetry', fake_telemetry), \
+                patch.object(c.incident, 'collect', return_value={'journal': None}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            yield tick, Path(d)/'incidents', calls
+
+    def test_partial_failure_recovers_without_restart(self):
+        with self.timer(c.Settings((M, P))) as (tick, folder, calls):
+            for n in range(20):
+                tick(5000+n*60, 'timeout', 'ok')
+            with patch.object(c, 'run', return_value=CompletedProcess([], 0, '')):
+                tick(6200, 'ok', 'ok')
+            self.assertEqual(len(list(folder.glob('*.json'))), 1)
+            report = json.loads((folder/'5000.json').read_text())
+            self.assertEqual(report['restart'], 'not_requested')
+            self.assertEqual(report['affected'], [1])
+            self.assertEqual(report['recovered_at'], c.incident.utc(6200))
+            self.assertEqual(len(report['after']), 15)
+            self.assertNotIn('observing', json.loads(c.STATE.read_text()))
+            self.assertFalse(calls)
+
+    def test_failed_snapshot_resets_streak_and_is_recorded(self):
+        with self.timer(c.Settings((M,), failures=2)) as (tick, folder, calls):
+            tick(5000, 'timeout')
+            with patch.object(c, 'snapshot', side_effect=TimeoutExpired('private', 5)), self.assertRaises(SystemExit):
+                tick(5060)
+            tick(5120, 'timeout')
+            self.assertFalse(calls)
+            tick(5180, 'timeout')
+            self.assertEqual(len(calls), 1)
+            with patch.object(c, 'snapshot', side_effect=OSError('private')), self.assertRaises(SystemExit):
+                tick(5240)
+            raw = (folder/'5000.json').read_text()
+            self.assertNotIn('private', raw)
+            report = json.loads(raw)
+            self.assertEqual(report['before'][1]['errors'], {'status': 'TimeoutExpired'})
+            self.assertEqual(report['after'][0]['errors'], {'status': 'OSError'})
+            self.assertEqual(report['after'][0]['peers'][0]['tsmp'], 'unknown')
+
+    def test_corrupt_observation_does_not_block_recovery(self):
+        with self.timer(c.Settings((M,), failures=2)) as (tick, folder, calls):
+            tick(5000, 'timeout')
+            original = folder / '5000.json'
+            doc = json.loads(original.read_text())
+            doc['affected'] = [None]
+            original.write_text(json.dumps(doc))
+            tick(5060, 'timeout')
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(json.loads(original.read_text()), doc)
+            self.assertEqual(json.loads((folder/'5060.json').read_text())['restart'], 'command_ok')
+
+    def test_missing_peer_map_is_not_a_timeout(self):
+        data = {'BackendState': 'Running', 'Self': {'TailscaleIPs': [LOCAL]}, 'Peer': None}
+        with patch.object(c, 'run', return_value=CompletedProcess([], 0, json.dumps(data))):
+            self.assertRaises(SystemExit, c.snapshot, [M])
+
+    def test_cli_error_then_normal_probe(self):
+        with self.timer(c.Settings((M,))) as (tick, folder, calls):
+            with patch.object(c, 'snapshot', side_effect=SystemExit('private')), self.assertRaises(SystemExit):
+                tick(5000)
+            with patch.object(c, 'run', return_value=CompletedProcess([], 0, '')):
+                tick(5060, 'ok')
+            report = json.loads((folder/'5000.json').read_text())
+            self.assertEqual(report['first']['errors'], {'status': 'invalid_status'})
+            self.assertEqual(report['recovered_at'], c.incident.utc(5060))
+            self.assertFalse(calls)
+
+    def test_retry_only_once_after_cooldown(self):
+        with self.timer(c.Settings((M,), failures=2, cooldown_minutes=3), rc=1) as (tick, folder, calls):
+            tick(5000, 'timeout')
+            with self.assertRaises(CalledProcessError):
+                tick(5060, 'timeout')
+            tick(5120, 'timeout')
+            tick(5180, 'timeout')
+            self.assertEqual(len(calls), 1)
+            with self.assertRaises(CalledProcessError):
+                tick(5240, 'timeout')
+            self.assertTrue(json.loads((folder/'5240.json').read_text())['retry'])
+            for i in range(1, 10):
+                tick(5240+i*60, 'timeout')
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(json.loads(c.STATE.read_text())['locked'])
+            self.assertTrue(json.loads((folder/'5600.json').read_text())['locked'])
 
     def test_guard(self):
         for reply in ('offline', 'unknown', 'ok', 'timeout'):
@@ -48,7 +220,9 @@ class Recovery(unittest.TestCase):
             path = Path(d) / 'test.ini'
             for value in ('', M + ',' + M, 'bad', M + ',',
                           M + '\nssh_port = 0', M + '\nfailures = 1',
-                          M + '\ncooldown_minutes = 0', M + '\nextra = 1'):
+                          M + '\ncooldown_minutes = 0', M + '\nextra = 1',
+                          M + '\ncheck_gateway = maybe', M + '\nheadscale_host = https://bad/path',
+                          M + '\nheadscale_host = private@host', M + '\nheadscale_host = host..test'):
                 path.write_text('[monitor]\npeers=' + value)
                 self.assertRaises(SystemExit, c.load_config, path)
             path.write_text(f'[monitor]\npeers={M}, {P}\nssh_port=2222\nfailures=4\ncooldown_minutes=10')
@@ -93,7 +267,7 @@ class Recovery(unittest.TestCase):
         with patch.object(c.incident, 'network', return_value={}):
             fields = c.incident.collect(unittest.mock.Mock(side_effect=OSError()), {})
         self.assertIsNone(fields['journal'])
-        self.assertIsNone(fields['node_packets'])
+        self.assertIn('journal', fields['errors'])
 
     def test_restart_failure_and_transient_report_error(self):
         for error, expected in [(CalledProcessError(1, 'systemctl'), 'command_failed'),
@@ -103,6 +277,7 @@ class Recovery(unittest.TestCase):
                     patch.object(c, 'snapshot', return_value=(LOCAL, {M: {'Online': True}})), \
                     patch.object(c, 'probe', return_value='timeout'), \
                     patch.object(c.incident, 'collect', return_value={}), \
+                    patch.object(c.incident, 'telemetry', fake_telemetry), \
                     patch.object(c, 'run') as run, contextlib.redirect_stdout(io.StringIO()):
                 cfg = c.Settings((M,), failures=2)
                 tcp = CompletedProcess(['ss'], 0, SOCKET, '')
@@ -110,7 +285,7 @@ class Recovery(unittest.TestCase):
                 run.side_effect = [tcp, tcp, failure, tcp]
                 with patch.object(c.time, 'time', return_value=5000):
                     c.main('timer', cfg)
-                path = Path(d) / 'incidents' / '5060.json'
+                path = Path(d) / 'incidents' / '5000.json'
                 with patch.object(c.time, 'time', return_value=5060), \
                         patch.object(c.incident.os, 'fsync', side_effect=[OSError(), None]):
                     with self.assertRaises(type(error)):
@@ -121,7 +296,40 @@ class Recovery(unittest.TestCase):
                 report = json.loads(path.read_text())
                 self.assertEqual(report['restart'], expected)
                 self.assertEqual(report['after'][0]['peers'][0]['tsmp'], 'timeout')
-                self.assertTrue(json.loads(c.STATE.read_text())['locked'])
+                state = json.loads(c.STATE.read_text())
+                self.assertTrue(state['locked'])
+                self.assertEqual('retry' in state, expected == 'command_failed')
+
+    def test_end_to_end_without_optional_tools(self):
+        calls = []
+        def fake(*args, **kwargs):
+            if args[:2] == ('tailscale', 'status'):
+                status = {'BackendState': 'Running', 'Self': {'TailscaleIPs': [LOCAL]},
+                          'Peer': {ip: {'Online': True, 'TailscaleIPs': [ip],
+                                       'HostName': 'private'} for ip in (M, P)}}
+                return CompletedProcess(args, 0, json.dumps(status))
+            if args[0] == 'ss':
+                return CompletedProcess(args, 0, '')
+            if args[:2] == ('tailscale', 'ping'):
+                return CompletedProcess(args, 1, f'ping "{args[-1]}" timed out', 'no reply')
+            if args[:2] == ('systemctl', 'try-restart'):
+                calls.append(args)
+                return CompletedProcess(args, 0)
+            raise FileNotFoundError('private failure')
+        cfg = c.Settings((M, P), failures=2, check_gateway=True, headscale_host='private.example')
+        with tempfile.TemporaryDirectory() as d, patch.object(c, 'STATE', Path(d)/'state.json'), \
+                patch.object(c, 'run', fake), contextlib.redirect_stdout(io.StringIO()):
+            for t in (5000, 5060):
+                with patch.object(c.time, 'time', return_value=t):
+                    c.main('timer', cfg)
+            raw = (Path(d)/'incidents'/'5000.json').read_text()
+            for token in (M, P, LOCAL, 'private', 'no reply'):
+                self.assertNotIn(token, raw)
+            report = json.loads(raw)
+            self.assertEqual(report['restart'], 'command_ok')
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(set(report['errors']), {'journal', 'version'})
+            self.assertEqual(set(report['first']['errors']), {'route', 'headscale', 'daemon', 'metrics'})
 
     def test_mock_timer(self):
         calls = []
@@ -130,7 +338,7 @@ class Recovery(unittest.TestCase):
             if args[0] == 'ss':
                 return CompletedProcess(args, 0, SOCKET, '')
             if args[0] == 'tailscale':
-                return CompletedProcess(args, 1, '', 'no reply')
+                return CompletedProcess(args, 1, f'ping "{M}" timed out', 'no reply')
             if args[0] == 'systemctl':
                 before = json.loads(report.read_text())
                 self.assertEqual(before['restart'], 'planned')
@@ -141,8 +349,9 @@ class Recovery(unittest.TestCase):
             return CompletedProcess(args, 0)
         with tempfile.TemporaryDirectory() as d, patch.object(c, 'STATE', Path(d)/'state.json'), \
                 patch.object(c, 'snapshot', return_value=(LOCAL, {M: {'Online': True}})), \
+                patch.object(c.incident, 'telemetry', fake_telemetry), \
                 patch.object(c, 'run', fake), contextlib.redirect_stdout(io.StringIO()):
-            report = Path(d) / 'incidents' / '5120.json'
+            report = Path(d) / 'incidents' / '5000.json'
             c.main('check', c.Settings((M,)))
             self.assertFalse(c.STATE.exists())
             for i in range(7):
