@@ -222,12 +222,39 @@ wait_for_service() {
   service_check
 }
 
-# No Tailscale dependency for a kit that has never enabled mobile access.
+# Optional forwarding must not prevent managing the underlying T3 service.
 MOBILE_STATE="$HOME/.local/state/t3code-kit/mobile.json"
 mobile() {
   plain_path "$MOBILE_STATE"
   /usr/bin/python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/mobile.py" "$1" "$MOBILE_STATE" "$T3_HOME/runtime/versions/$VERSION/t3"
 }
 mobile_if_managed() {
-  if [[ -e $MOBILE_STATE || -L $MOBILE_STATE ]]; then mobile "$1"; fi
+  if [[ -e $MOBILE_STATE || -L $MOBILE_STATE ]]; then
+    mobile "$1"
+  else
+    mobile audit
+  fi
+}
+
+# Run in a subshell because plain_path may call exit. Never ignore a failed
+# cleanup during uninstall, where the service and recovery context disappear.
+mobile_advisory() {
+  if ! (mobile_if_managed "$1"); then
+    echo '경고: TCP 13773 포워딩이 남아 있을 수 있습니다. tailscale serve status로 확인하고 키트가 관리 중인 규칙만 mobile.sh disable로 정리하세요.' >&2
+  fi
+}
+
+activation_failed() {
+  mobile_advisory disable
+  fail '서비스 활성화에 실패했습니다. 서비스 상태와 설정을 확인하세요.'
+}
+
+verify_activation() {
+  if ! (wait_for_service); then
+    mobile_advisory disable
+    check_unit
+    systemctl --user stop "$UNIT"
+    fail '검증 실패로 서비스를 중지했습니다. 설정을 확인하세요.'
+  fi
+  mobile_advisory check
 }

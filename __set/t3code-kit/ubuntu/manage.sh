@@ -4,10 +4,10 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 [[ $# -le 1 ]] || fail 'manage.sh [start|stop|restart|status|logs|check|update]'
 case ${1:-status} in
-  check) login_privacy_ready "$(account_login_shell)" || fail 'SSH 로그인 셸의 개인정보 설정을 확인하세요.'; require_t3; service_check; mobile_if_managed check ;;
+  check) login_privacy_ready "$(account_login_shell)" || fail 'SSH 로그인 셸의 개인정보 설정을 확인하세요.'; require_t3; service_check; mobile_advisory check ;;
   status) require_t3; check_unit; "$T3" service status ;;
   logs) check_unit; journalctl --user -u "$UNIT" _COMM=systemd -n 100 -f ;;
-  stop) lock_changes; check_unit; mobile_if_managed disable; systemctl --user stop "$UNIT" ;;
+  stop) lock_changes; check_unit; mobile_advisory disable; systemctl --user stop "$UNIT" ;;
   start|restart)
     lock_changes; require_t3; check_unit; check_policy; no_other_server
     grep -Fxq "ExecStart=$T3 __service-launcher" "$FRAGMENT" || fail "설치된 서비스 버전을 확인하세요."
@@ -21,9 +21,8 @@ if state.get("activeVersion") != sys.argv[2] or state.get("update"):
 PYCODE
     # Never start if the privacy configuration has drifted.
     render_env --check
-    mobile_if_managed check
-    systemctl --user "$1" "$UNIT"
-    if ! (wait_for_service); then systemctl --user stop "$UNIT"; exit 1; fi
+    systemctl --user "$1" "$UNIT" || activation_failed
+    verify_activation
     ;;
   update) exec bash "$(dirname -- "${BASH_SOURCE[0]}")/install.sh" ;;
   *) echo 'manage.sh [start|stop|restart|status|logs|check|update]' >&2; exit 2 ;;

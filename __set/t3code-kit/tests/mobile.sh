@@ -16,13 +16,18 @@ login_privacy_ready() { :; }
 account_login_shell() { echo /bin/bash; }
 service_check() { [[ ! -e "$HOME/bad" ]]; }
 check_unit() { :; }
+check_policy() { :; }
+install_login_privacy() { :; }
+wait_for_service() { service_check; }
+POLICY="$HOME/policy"
+touch "$POLICY"
 MOCK
 cat >bin/tailscale <<'MOCK'
 #!/bin/bash
 set -eu
 case "$*" in
-  'status --json') printf '{"BackendState":"%s","TailscaleIPs":["100.64.0.9"],"Self":{"ID":"9","DNSName":"vm.example."}}' "${BACKEND:-Running}" ;;
-  'serve status --json') cat "$HOME/rules" ;;
+  'status --json') printf '{"BackendState":"%s","TailscaleIPs":["100.64.0.9"],"Self":{"ID":"9","DNSName":"%s"}}' "${BACKEND:-Running}" "${DNS:-vm.example.}" ;;
+  'serve status --json') [[ ! -e $HOME/unreachable ]]; cat "$HOME/rules" ;;
   *) exit 99 ;;
 esac
 MOCK
@@ -46,11 +51,19 @@ MOCK
 printf '#!/bin/sh\ntest ! -e "$HOME/busy" || echo busy\n' >bin/ss
 # shellcheck disable=SC2016
 printf '#!/bin/sh\necho "$*" >>"$HOME/unit"\n' >bin/systemctl
+printf '#!/bin/sh\necho yes\n' >bin/loginctl
+# shellcheck disable=SC2016
+printf '#!/bin/bash\ntouch "${@: -1}"\n' >bin/curl
+printf '#!/bin/sh\ncat >/dev/null\n' >bin/sha256sum
 chmod +x bin/*
 runtime="$HOME/.t3/runtime/versions/$(tr -d '\r' <VERSION)"
 mkdir -p "$runtime"
 cat >"$runtime/t3" <<'MOCK'
 #!/bin/bash
+case "$*" in
+  "policy check "*|"service restart") exit 0 ;;
+  "service install") [[ ! -e $HOME/install-fail ]]; exit ;;
+esac
 if [[ $* == 'uninstall --yes' ]]; then
   [[ ! -e $HOME/.local/state/t3code-kit/mobile.json ]] || exit 92
   rm -r "$HOME/.t3/runtime"
@@ -108,8 +121,10 @@ out=$(interactive pair)
 ! grep -q TESTCODE "$state" || exit 1
 echo '{"TCP":{"13773":{"TCPForward":"127.0.0.1:9999"}}}' >"$HOME/race"
 reject mob disable
-reject bash ubuntu/manage.sh stop
-[[ -f $state && ! -e $HOME/unit ]]
+bash ubuntu/manage.sh stop 2>warning
+grep -q 13773 warning
+cmp "$HOME/race" "$HOME/rules"
+[[ -f $state ]]
 rm "$HOME/race"
 cp "$HOME/enabled" "$HOME/rules"
 mv "$state" "$HOME/keep"
@@ -126,6 +141,75 @@ grep -Fq -- '--user stop t3code.service' "$HOME/unit"
 mob disable
 cmp "$HOME/original" "$HOME/rules"
 [[ ! -e $state ]]
+# Reproduce activation failures and Tailnet outages without live systemd or network.
+version=$(basename "$runtime")
+bash -c 'source ubuntu/common.sh; render_env "$T3_HOME/service.env"'
+echo "$version" >"$runtime/.install-complete"
+mkdir -p "$HOME/.config/systemd/user"
+printf 'ExecStart=%s/t3 __service-launcher\n' "$runtime" >"$HOME/.config/systemd/user/t3code.service"
+printf '{"activeVersion":"%s"}' "$version" >"$HOME/.t3/runtime/service-state.json"
+interactive enable
+cp "$state" saved
+restore_mobile() {
+  cp saved "$state"
+  cp "$HOME/enabled" "$HOME/rules"
+}
+for command in restart update; do
+  touch "$HOME/bad"
+  reject bash ubuntu/manage.sh "$command"
+  grep -q "검증 실패" output || { cat output; exit 1; }
+  cmp "$HOME/original" "$HOME/rules"
+  [[ ! -e $state ]]
+  rm "$HOME/bad"
+  restore_mobile
+  BACKEND=Stopped bash ubuntu/manage.sh "$command" 2>warning
+  grep -q 13773 warning
+  cmp "$HOME/enabled" "$HOME/rules"
+done
+touch "$HOME/install-fail"
+reject bash ubuntu/manage.sh update
+cmp "$HOME/original" "$HOME/rules"
+rm "$HOME/install-fail"
+restore_mobile
+: >"$HOME/unit"
+touch "$HOME/unreachable"
+BACKEND=Stopped bash ubuntu/manage.sh stop 2>warning
+grep -q 13773 warning
+grep -Fq -- '--user stop t3code.service' "$HOME/unit"
+[[ -e $state ]]
+rm "$HOME/unreachable"
+BACKEND=Stopped reject mob pair
+BACKEND=Stopped mob disable
+cmp "$HOME/original" "$HOME/rules"
+restore_mobile
+cp "$HOME/original" "$HOME/rules"
+BACKEND=Stopped reject mob disable
+[[ -f $state ]]
+restore_mobile
+DNS=other.different. reject mob disable
+DNS=renamed.example. mob disable
+cmp "$HOME/original" "$HOME/rules"
+restore_mobile
+touch "$HOME/bad" "$HOME/fail"
+: >"$HOME/unit"
+reject bash ubuntu/manage.sh restart
+grep -q 13773 output
+grep -Fq -- '--user stop t3code.service' "$HOME/unit"
+[[ -e $state ]]
+rm "$HOME/bad" "$HOME/fail" "$state"
+for action in check stop; do
+  bash ubuntu/manage.sh "$action" 2>warning
+  grep -q 13773 warning
+  cmp "$HOME/enabled" "$HOME/rules"
+done
+reject bash ubuntu/uninstall.sh
+grep -q 13773 output
+reject bash ubuntu/uninstall.sh --purge <<< DELETE
+grep -q 13773 output
+cmp "$HOME/enabled" "$HOME/rules"
+[[ -x $runtime/t3 ]]
+cp "$HOME/original" "$HOME/rules"
+rm "$HOME/.config/systemd/user/t3code.service"
 mkdir -p "$HOME/.t3/userdata" "$HOME/.ssh" "$HOME/.codex"
 touch "$HOME/.t3/userdata/keep" "$HOME/.ssh/config" "$HOME/.codex/auth.json"
 cp "$runtime/t3" fixture

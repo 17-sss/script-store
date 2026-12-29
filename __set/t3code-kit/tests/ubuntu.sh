@@ -7,6 +7,10 @@ trap 'rm -rf -- "$tmp"' EXIT
 export HOME="$tmp/home" PATH="$tmp/bin:/usr/bin:/bin"
 unset XDG_CONFIG_HOME T3CODE_HOME CODEX_HOME GEMINI_HOME GIT_CONFIG_GLOBAL GOOGLE_APPLICATION_CREDENTIALS
 mkdir -p "$HOME" "$tmp/bin"
+# Keep the optional Serve audit isolated even on a host with Tailscale installed.
+cp -r "$kit" "$kit/../VERSION" "$tmp/"
+kit="$tmp/ubuntu"
+sed -i "s|/usr/bin/tailscale|$tmp/bin/tailscale|" "$kit/mobile.py"
 cat > "$tmp/bin/systemctl" <<'MOCK'
 #!/bin/sh
 case "$2" in show) printf '%s' "${MOCK_FRAGMENT:-}";; *) exit 90;; esac

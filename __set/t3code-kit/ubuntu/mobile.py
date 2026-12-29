@@ -20,16 +20,21 @@ def fail(message):
 
 def read_json(*args):
     # Never echo command output or stderr on parse/CLI errors (pairing secrets).
-    result = subprocess.run(args, capture_output=True)
+    result = subprocess.run(args, capture_output=True, timeout=5 if args[0] == TS else None)
     if result.returncode:
         fail(f"{Path(args[0]).name} {args[1]} 실패. 서비스와 권한을 확인하세요.")
     return json.loads(result.stdout)
 
 
-def rule():
+def serve_config():
     cfg = read_json(TS, "serve", "status", "--json")
     if not isinstance(cfg, dict):
         fail("Serve 설정을 확인할 수 없습니다.")
+    return cfg
+
+
+def rule():
+    cfg = serve_config()
     for part in [cfg, *cfg.get("Foreground", {}).values(), *cfg.get("Services", {}).values()]:
         for key in ("Web", "AllowFunnel"):
             if any(name.endswith(":" + PORT) for name in part.get(key, {})):
@@ -40,21 +45,27 @@ def rule():
     return PORT in cfg.get("TCP", {})
 
 
-def node():
+def node(allow_stopped=False):
     status = read_json(TS, "status", "--json")
     peer = status["Self"]
-    if status["BackendState"] != "Running" or not peer["ID"]:
+    running = status["BackendState"] == "Running"
+    if not (running or (allow_stopped and status["BackendState"] == "Stopped")) or not peer["ID"]:
         fail("Tailscale 연결과 로그인 상태를 확인하세요.")
     ip = next((ip for ip in status["TailscaleIPs"] if ipaddress.ip_address(ip).version == 4), None)
     if not ip or ipaddress.ip_address(ip) not in ipaddress.ip_network("100.64.0.0/10"):
         fail("기본 Tailscale IPv4 대역을 확인하세요.")
-    return dict(node=peer["ID"], dns=peer["DNSName"], ip=ip, port=PORT, target=TARGET)
+    return dict(node=peer["ID"], dns=peer["DNSName"], ip=ip, port=PORT, target=TARGET), running
+
+
+def identity(profile):
+    # Existing records store the full MagicDNS name. Only the host label is mutable.
+    return {**profile, "dns": profile["dns"].rstrip(".").partition(".")[2].lower()}
 
 
 def authorize(profile, expected):
     # Do not let a password prompt separate the final checks from the mutation.
     subprocess.run([SUDO, "-v"], check=True)
-    if node() != profile or rule() != expected:
+    if node(allow_stopped=expected)[0] != profile or rule() != expected:
         fail("Tailscale 설정이 변경되었습니다. 중단합니다.")
 
 
@@ -76,22 +87,32 @@ def pair(t3, url):
 
 def main(action, state, t3):
     os.umask(0o077)
-    profile = node()
+    if action == "audit":
+        # A missing record is never permission to delete or adopt a forwarding rule.
+        if not os.path.exists(TS):
+            return
+        tcp = serve_config().get("TCP", {}).get(PORT, {})
+        if tcp.get("TCPForward") == TARGET:
+            fail(f"상태 파일 없이 TCP {PORT} → {TARGET} 규칙이 남아 있습니다. tailscale serve status로 소유자를 확인하세요.")
+        return
+    profile, running = node(allow_stopped=action == "disable")
     url = f"http://{profile['ip']}:{PORT}"
     owned = state.exists()
     if owned:
         if not state.is_file() or state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
             fail("모바일 상태 파일의 소유권과 권한을 확인하세요.")
-        if json.loads(state.read_bytes()) != profile:
+        if identity(json.loads(state.read_bytes())) != identity(profile):
             fail("등록된 Tailscale 기기 또는 주소가 다릅니다. 원래 프로필에서 확인하세요.")
     active = rule()
     if active and not owned:
         fail("키트가 생성하지 않은 기존 13773 규칙입니다. 변경하지 않습니다.")
     if action == "disable":
+        if not running and not active and owned:
+            fail("중지된 Tailscale에서 규칙을 확인할 수 없습니다. 연결 복구 후 다시 시도하세요.")
         if active:
             authorize(profile, True)
-            subprocess.run([SUDO, "-n", TS, "serve", "--tcp=" + PORT, "off"], check=True)
-            if node() != profile or rule():
+            subprocess.run([SUDO, "-n", TS, "serve", "--tcp=" + PORT, "off"], check=True, timeout=10)
+            if node(allow_stopped=True)[0] != profile or rule():
                 fail("포워딩이 남아 있습니다. tailscale serve status를 확인하세요.")
         if owned:
             state.unlink()
@@ -110,7 +131,7 @@ def main(action, state, t3):
                 json.dump(profile, out)
         # Keep the record on ambiguous failure so disable can still recover.
         result = subprocess.run([SUDO, "-n", TS, "serve", "--bg", "--tcp=" + PORT, "tcp://" + TARGET])
-        if node() != profile:
+        if node()[0] != profile:
             fail("Tailscale 프로필이 변경되었습니다. 포워딩을 직접 확인하세요.")
         active = rule()
         if not active:
@@ -131,5 +152,5 @@ def main(action, state, t3):
 if __name__ == "__main__":
     try:
         main(sys.argv[1], Path(sys.argv[2]), sys.argv[3])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, subprocess.CalledProcessError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, subprocess.SubprocessError):
         fail("모바일 처리 실패. tailscale serve status와 키트 상태 파일을 확인하세요.")

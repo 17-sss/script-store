@@ -137,8 +137,9 @@ bash ubuntu/mobile.sh disable
 
 - **연결 방식** — [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve)의 영구 TCP 규칙 하나로 Tailnet 13773을 `127.0.0.1:3773`에 연결한다. 일반 LAN, Funnel, T3 Connect, T3 자체 HTTPS Serve는 켜지 않는다. HTTP는 Tailscale 터널에서 암호화된다. [iOS 2.6.2](https://github.com/pingdotgg/t3code/blob/695890a45546c3507e8e0a7a9835d39e6aa50d69/apps/mobile/src/features/connection/pairing.ts)와 서버 0.1.16은 프로토콜 2를 사용한다. 인증서가 없는 Headscale에서는 `t3 pair --tailscale`을 쓰지 않는다.
 - **인증** — [공식 CLI](https://github.com/pingdotgg/t3code/blob/v0.1.16/apps/server/src/cli/auth.ts)가 발급하는 5분짜리 일회용 코드다. QR과 코드를 공유하지 않는다. 키트는 별도 인증 파일이나 로그를 만들지 않는다. [T3 자체 DB](https://github.com/pingdotgg/t3code/blob/v0.1.16/apps/server/src/persistence/AuthPairingLinks.ts)와 터미널 스크롤백에는 인증정보가 남을 수 있다. disable은 기기 인증을 폐기하지 않는다. 필요하면 **Settings → Sharing & access**에서 세션도 해제한다. Ubuntu 정책은 iOS 앱 자체의 통신까지 제어하지 않는다.
-- **관리** — 재부팅, restart, update에서는 규칙을 유지한다. 키트의 stop과 일반 제거 및 Purge는 먼저 규칙을 해제하며, 이후 다시 쓰려면 enable을 실행한다. 서비스 장애나 키트 밖에서 중지하면 포워딩이 남아 다른 3773 프로세스로 연결될 수 있다. 이때는 disable로 닫는다.
-- **충돌** — `~/.local/state/t3code-kit/mobile.json`에는 기기 ID, DNS 이름, IP와 포워딩 대상만 보관한다. 프로필 전환 전 disable을 실행한다. 다른 13773 규칙이나 상태 불일치가 있으면 자동 변경을 중단한다. `tailscale serve status`로 확인하고 전체 설정을 reset하지 않는다. 같은 포트와 대상으로 외부에서 규칙을 다시 만들면 소유자를 구별할 수 없으므로 활성화 중에는 이 포트를 별도로 관리하지 않는다.
+- **서비스 관리** — 재부팅과 정상적인 재시작·업데이트에서는 규칙을 유지한다. `stop`이나 기동·검증 실패 시 키트는 소유한 규칙을 해제한다. 다시 사용하려면 `enable`을 실행한다. Tailscale 장애로 확인이나 해제가 실패해도 T3 관리 명령은 경고를 출력하고 계속 진행한다. 이때 T3 중지가 성공해도 포워딩은 남을 수 있다.
+- **장애 복구** — 다른 프로세스가 3773을 사용하기 전에 `tailscale serve status`를 확인한다. `bash ubuntu/mobile.sh disable`은 VPN이 꺼져 있어도 로컬 데몬에서 기기와 규칙을 확인할 수 있으면 해제를 시도한다. 확인할 수 없으면 상태 파일을 유지하므로 원래 프로필 연결을 복구한 후 다시 실행한다. 키트 밖에서 서비스를 중지하거나 서버가 갑자기 종료된 경우에도 확인이 필요하다.
+- **소유권과 제거** — `~/.local/state/t3code-kit/mobile.json`은 기기 ID, DNS 이름, IP, 포트와 대상을 기록한다. 같은 DNS 도메인에서 기기 이름만 바꿔도 해제할 수 있다. 프로필을 바꾸기 전에는 먼저 해제한다. 상태 파일을 잃어버리면 동일한 규칙도 자동 삭제하지 않는다. 일반 제거와 Purge는 규칙 정리에 실패하거나 소유권이 불분명한 `13773 → 127.0.0.1:3773` 규칙이 있으면 중단한다. 규칙 소유자를 확인하고 해당 규칙만 정리한 뒤 다시 실행한다. 전체 Serve 설정을 초기화하지 않는다. 활성화 중 같은 규칙을 외부에서 다시 만들면 소유자를 구별할 수 없다.
 
 ## 구독 계정과 인증 데이터
 
