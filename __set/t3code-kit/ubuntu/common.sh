@@ -110,7 +110,7 @@ with open(f"/proc/{pid}/environ", "rb") as f:
 if (env.get(b"T3CODE_TELEMETRY_ENABLED") != b"false" or env.get(b"T3CODE_OTEL_SDK_DISABLED") != b"true"
         or env.get(b"T3CODE_TAILSCALE_SERVE") != b"false"):
     sys.exit("서버 프로세스의 개인정보 설정을 확인하세요.")
-print(f"T3 Code {sys.argv[2]} / PID {pid} / 127.0.0.1:3773 / telemetry off / OTel off / Tailscale Serve off")
+print(f"T3 Code {sys.argv[2]} / PID {pid} / 127.0.0.1:3773 / telemetry off / OTel off / T3-managed Serve off")
 for name in ("node", "codex", "agy"):
     print(f"{name}: {shutil.which(name, path=os.fsdecode(env.get(b'PATH', b''))) or 'PATH에서 찾지 못함'}")
 PY
@@ -220,4 +220,14 @@ wait_for_service() {
     sleep 1
   done
   service_check
+}
+
+# No Tailscale dependency for a kit that has never enabled mobile access.
+MOBILE_STATE="$HOME/.local/state/t3code-kit/mobile.json"
+mobile() {
+  plain_path "$MOBILE_STATE"
+  /usr/bin/python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/mobile.py" "$1" "$MOBILE_STATE" "$T3_HOME/runtime/versions/$VERSION/t3"
+}
+mobile_if_managed() {
+  if [[ -e $MOBILE_STATE || -L $MOBILE_STATE ]]; then mobile "$1"; fi
 }

@@ -84,14 +84,29 @@ grep -Fxq 'T3CODE_TELEMETRY_ENABLED=false' /tmp/env
 grep -Fxq 'T3CODE_OTEL_SDK_DISABLED=true' /tmp/env
 grep -Fxq 'T3CODE_TAILSCALE_SERVE=false' /tmp/env
 "$t3" policy show | grep -F 'loaded this policy.' >/dev/null
-"$t3" auth pairing create --json | jq -ce '{credential}' >/tmp/credential
-pair() {
-  curl -sS -o /tmp/result -w '%{http_code}' -c /tmp/cookies -H 'Content-Type: application/json' \
-    --data-binary @/tmp/credential http://127.0.0.1:3773/api/auth/browser-session
-}
-[[ $(pair) == 200 ]]
-curl -fsS -b /tmp/cookies http://127.0.0.1:3773/api/auth/session | jq -e '.authenticated == true' >/dev/null
-[[ $(pair) == 401 ]]
+# Exercise the same pairing path as mobile.sh with a Tailnet Host and no token files.
+python3 -I - "$t3" <<'PY'
+import http.client, json, subprocess, sys
+url = "http://100.64.0.9:13773"
+issued = json.loads(subprocess.check_output([
+    sys.argv[1], "auth", "pairing", "create", "--base-url", url, "--ttl", "5m", "--json"
+]))
+assert issued["pairUrl"] == url + "/pair#token=" + issued["credential"]
+def exchange():
+    conn = http.client.HTTPConnection("127.0.0.1", 3773, timeout=5)
+    conn.request("POST", "/api/auth/browser-session", json.dumps({"credential": issued["credential"]}),
+                 {"Content-Type": "application/json", "Host": "100.64.0.9:13773"})
+    response = conn.getresponse()
+    cookie = response.getheader("Set-Cookie", "").split(";")[0]
+    conn.close()
+    return response.status, cookie
+status, cookie = exchange()
+assert status == 200 and cookie
+conn = http.client.HTTPConnection("127.0.0.1", 3773, timeout=5)
+conn.request("GET", "/api/auth/session", headers={"Cookie": cookie})
+assert json.load(conn.getresponse())["authenticated"]
+assert exchange()[0] == 401
+PY
 if [[ -f /remote-launch.sh ]]; then
   kill "$launcher"
   wait "$launcher" || true

@@ -6,6 +6,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 for cmd in curl tar sha256sum ss systemctl loginctl; do command -v "$cmd" >/dev/null || fail "$cmd 필요"; done
 lock_changes
 check_unit
+mobile_if_managed check
 /usr/bin/python3 -I - "$T3_HOME" "$VERSION" <<'PYCODE'
 import json, pathlib, re, sys
 home = pathlib.Path(sys.argv[1])
@@ -126,3 +127,4 @@ if ! (wait_for_service); then
   systemctl --user stop "$UNIT"
   fail '검증 실패로 서비스를 중지했습니다. 설정을 검토한 뒤 재설치하세요.'
 fi
+mobile_if_managed check

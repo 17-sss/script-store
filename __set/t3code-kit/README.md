@@ -104,6 +104,42 @@ export T3CODE_TELEMETRY_ENABLED=false T3CODE_OTEL_SDK_DISABLED=true T3CODE_TAILS
 
 기존 파일이 비대화형 셸에서 일찍 `return`하거나 `exit`하면 끝에 추가한 줄이 실행되지 않는다. 이 경우 설치는 중단되고, 파일에 다른 편집이 없으면 방금 추가한 부분도 되돌린다. 위 설정을 종료문 앞에 두고 다시 실행한다.
 
+## iPhone에서 같은 서버에 연결하기 (선택)
+
+기본값은 꺼짐이다. 기존 Ubuntu 서비스와 DB를 그대로 사용하며 Mac과 Windows의 SSH 설정도 유지한다. Ubuntu와 iPhone이 같은 Headscale 네트워크에 연결돼 있어야 한다. **회사 Tailnet이면 먼저 ACL에서 Ubuntu TCP 13773을 본인 기기로 제한할 수 있는지 확인한다.** 허용된 다른 기기도 로그인 화면과 서버에 접근할 수 있다. 키트는 ACL을 바꾸지 않는다.
+
+1. Ubuntu에서 다음을 실행한다. 먼저 기존 서비스 PID를 확인한다. 활성화 시 접근 범위를 확인하고 `ENABLE`을 입력한다. Serve 규칙 변경에만 sudo를 사용한다.
+
+```bash
+bash ubuntu/mobile.sh status
+bash ubuntu/mobile.sh enable
+bash ubuntu/mobile.sh status
+```
+
+2. iPhone에서 Tailscale을 연결하고 Safari로 상태 출력의 주소 뒤에 `/.well-known/t3/environment`를 붙여 연다. 예를 들어 `http://100.64.0.9:13773/.well-known/t3/environment`에 서버 버전이 보이면 다음 단계로 진행한다. 실패하면 같은 Headscale 프로필, 기기 온라인 여부, ACL, Shields Up 및 iOS 로컬 네트워크 권한을 확인한다. 서버의 status만으로 폰에서의 접근은 검증되지 않는다.
+3. Ubuntu의 녹화되지 않는 개인 터미널에서 아래 명령을 실행한다. [공식 iPhone 앱](https://apps.apple.com/kr/app/id6787819824)에서 직접 연결을 선택해 QR을 스캔한다. Ubuntu에 `/usr/bin/qrencode`가 없으면 주소와 일회용 코드를 직접 입력한다. 주소에 `http://`를 포함한다.
+
+```bash
+# QR이 필요한 경우에만 먼저 실행
+sudo apt install qrencode
+```
+
+```bash
+bash ubuntu/mobile.sh pair
+```
+
+4. PC에서 쓰던 프로젝트와 스레드를 열고, 폰에서 보낸 메시지가 PC에도 나타나는지 확인한다. `bash ubuntu/manage.sh check`로 PID와 정책을 다시 확인한다. Wi-Fi를 끄고 셀룰러와 Tailscale로 재접속해 본다. Tailscale을 끄면 해당 주소로 새 연결이 실패해야 한다.
+
+```bash
+# 모바일 접속 경로만 닫기
+bash ubuntu/mobile.sh disable
+```
+
+- **연결 방식** — [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve)의 영구 TCP 규칙 하나로 Tailnet 13773을 `127.0.0.1:3773`에 연결한다. 일반 LAN, Funnel, T3 Connect, T3 자체 HTTPS Serve는 켜지 않는다. HTTP는 Tailscale 터널에서 암호화된다. [iOS 2.6.2](https://github.com/pingdotgg/t3code/blob/695890a45546c3507e8e0a7a9835d39e6aa50d69/apps/mobile/src/features/connection/pairing.ts)와 서버 0.1.16은 프로토콜 2를 사용한다. 인증서가 없는 Headscale에서는 `t3 pair --tailscale`을 쓰지 않는다.
+- **인증** — [공식 CLI](https://github.com/pingdotgg/t3code/blob/v0.1.16/apps/server/src/cli/auth.ts)가 발급하는 5분짜리 일회용 코드다. QR과 코드를 공유하지 않는다. 키트는 별도 인증 파일이나 로그를 만들지 않는다. [T3 자체 DB](https://github.com/pingdotgg/t3code/blob/v0.1.16/apps/server/src/persistence/AuthPairingLinks.ts)와 터미널 스크롤백에는 인증정보가 남을 수 있다. disable은 기기 인증을 폐기하지 않는다. 필요하면 **Settings → Sharing & access**에서 세션도 해제한다. Ubuntu 정책은 iOS 앱 자체의 통신까지 제어하지 않는다.
+- **관리** — 재부팅, restart, update에서는 규칙을 유지한다. 키트의 stop과 일반 제거 및 Purge는 먼저 규칙을 해제하며, 이후 다시 쓰려면 enable을 실행한다. 서비스 장애나 키트 밖에서 중지하면 포워딩이 남아 다른 3773 프로세스로 연결될 수 있다. 이때는 disable로 닫는다.
+- **충돌** — `~/.local/state/t3code-kit/mobile.json`에는 기기 ID, DNS 이름, IP와 포워딩 대상만 보관한다. 프로필 전환 전 disable을 실행한다. 다른 13773 규칙이나 상태 불일치가 있으면 자동 변경을 중단한다. `tailscale serve status`로 확인하고 전체 설정을 reset하지 않는다. 같은 포트와 대상으로 외부에서 규칙을 다시 만들면 소유자를 구별할 수 없으므로 활성화 중에는 이 포트를 별도로 관리하지 않는다.
+
 ## 구독 계정과 인증 데이터
 
 - **Codex**는 Ubuntu에서 `codex login status`로 확인한다. 필요하면 `codex login`으로 ChatGPT에 로그인한다. Desktop의 원격 **Settings → Providers → Codex → Configure manually**에서 같은 바이너리와 기존 `CODEX_HOME`을 선택한다. 파일 기반 인증은 기본 `~/.codex/auth.json`에, 설정에 따라 OS 자격 증명 저장소에 있을 수 있다. 이 구성에는 T3 관리형 ChatGPT 연결이나 shadow home이 필요 없다. [T3의 Codex 설정](https://github.com/pingdotgg/t3code/blob/v0.1.16/docs/user/providers-codex.md) · [OpenAI 인증](https://developers.openai.com/codex/auth/)
@@ -167,12 +203,13 @@ Ubuntu에서는 공식 일반 제거도 `~/.t3/runtime`을 지운다. 독립 CLI
 | Ubuntu | Bash 문법, ShellCheck, 임시 HOME과 모의 systemd에서 반복 설치·제거, 재기동, 고정 버전 복구, 실패/충돌 및 purge 보호. 공식 아카이브의 SHA-256을 대조한 뒤 외부망과 실제 홈이 없는 Linux x64 네임스페이스에서 v0.1.16 서비스 런처 실행. 실제 자식 PID의 환경, loopback 리스너, 로드된 정책, 일회용 코드 사용 시 HTTP 200과 재사용 시 401 확인. v0.1.16 원격 SSH 런처가 기존 PID를 재사용하고, 서비스 중지 후 Bash와 Zsh 로그인 설정을 상속한 별도 서버를 기동하는 경우도 검증했다. |
 | macOS | Bash 문법, ShellCheck, 모의 Homebrew/launchctl로 재설치, 업데이트, 시작, 정책 충돌, 취소, 데이터 보존 확인. |
 | Windows | Linux용 PowerShell 7.4.13 파서, PSScriptAnalyzer 1.24.0, 5.1 호환성 정적 검사, 모의 패키지 설치/업데이트 실패, 재실행, 심볼릭 링크와 Git 데이터 보호 확인. |
-| 실기 검증 필요 | Ubuntu의 실제 systemd와 재부팅 후 복구, Finder/Dock 및 Explorer 환경 상속, Windows PowerShell 5.1 실행, 실기 서명/MDM/GPO/NTFS junction, 두 실제 Desktop에서 SSH 접속, 구독 계정 로그인과 모델 응답. 전체 네트워크 트래픽이나 공급자 바이너리 내부 동작은 감사하지 않았다. |
+| 실기 검증 필요 | Headscale ACL과 실제 iPhone 페어링, 포워딩 재부팅 유지, Ubuntu의 실제 systemd와 재부팅 후 복구, Finder/Dock 및 Explorer 환경 상속, Windows PowerShell 5.1 실행, 실기 서명/MDM/GPO/NTFS junction, 두 실제 Desktop에서 SSH 접속, 구독 계정 로그인과 모델 응답. 전체 네트워크 트래픽이나 공급자 바이너리 내부 동작은 감사하지 않았다. |
 
-Ubuntu 일반 사용자로 오프라인 회귀 검사를 다시 실행할 수 있다. 두 번째 명령에는 `bwrap`, `jq`, `curl`, `ss`, `mawk`와 SHA-256 대조 후 풀어 둔 Linux x64 아카이브 디렉터리가 필요하다.
+Ubuntu 일반 사용자로 오프라인 회귀 검사를 다시 실행할 수 있다. `tests/linux-runtime.sh`에는 `bwrap`, `jq`, `curl`, `ss`, `mawk`와 SHA-256 대조 후 풀어 둔 Linux x64 아카이브 디렉터리가 필요하다.
 
 ```bash
 bash tests/ubuntu.sh
+bash tests/mobile.sh  # 임시 HOME, 모의 Tailscale/sudo/T3 및 가상 터미널
 bash tests/linux-runtime.sh /path/to/extracted/t3-0.1.16-linux-x64
 ```
 

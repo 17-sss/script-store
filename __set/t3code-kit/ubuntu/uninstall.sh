@@ -129,6 +129,7 @@ else
   check_tree "$T3_HOME/runtime"
 fi
 check_protected "${targets[@]}"
+mobile_if_managed disable
 # Partial installs may lack a launcher. Leave ambiguous remnants for inspection.
 if [[ -x $T3 ]]; then
   require_t3
